@@ -143,8 +143,10 @@ end
 
 Times of the `num_saves + 1` stored snapshots. Snapshot k (k = 0…num_saves) is taken after step
 k·save_every, i.e. at t0 + k·save_every·Δt. Returns the historical `range(t0, tf, length)` when
-that is exact (steps divisible by save_every) so existing outputs are unchanged; otherwise the
-true times, with a warning that the last `steps − num_saves·save_every` steps are not in the history.
+that is exact (steps divisible by save_every, and steps·Δt = tf − t0 to 10⁻⁹ relative) so existing
+outputs are unchanged; otherwise the true times, with a warning that names what was dropped: the
+last `steps − num_saves·save_every` steps, or (Δt not dividing the window) the time between the
+last step and tf.
 
 NO `maxlog`, for the reason given at `_warn_escaped_particles`: this is a once-per-run diagnostic
 and `maxlog` is keyed by source location, so it silenced every run after the first in a campaign
@@ -154,12 +156,23 @@ out to 0.9 fm — half the requested evolution — and only the first said so. D
 silently is exactly what this warning exists to prevent.
 """
 function _snapshot_times(t0, tf, Δt, steps, save_every, num_saves)
-    if steps % save_every == 0
+    # The historical range is exact only when the steps also fill the window. With (tf − t0)/Δt not a
+    # whole number, `_step_count` floors it, the run stops short of tf, and claiming tf stretched the
+    # axis (t0 = 0, tf = 1.05, Δt = 0.1, save every 5: [0, 0.525, 1.05] for snapshots at 0, 0.5, 1.0;
+    # patrol F37, 2026-11-06). The tolerance is far above `_step_count`'s 64-ulp snap, so every window
+    # that divides keeps this branch bit for bit.
+    whole = abs(steps * Δt - (tf - t0)) <= 1e-9 * abs(tf - t0)
+    if steps % save_every == 0 && whole
         return range(t0, tf, length = num_saves + 1)
     end
-    dropped = steps - num_saves * save_every
-    @warn "save_interval does not divide the evolution: the last $dropped step(s) ($(dropped * Δt) fm) are not in the returned history; time_points reflect the snapshots actually taken" requested_final_time = tf last_snapshot = t0 + num_saves * save_every * Δt
-    return range(t0, t0 + num_saves * save_every * Δt, length = num_saves + 1)
+    last_snapshot = t0 + num_saves * save_every * Δt
+    if steps % save_every == 0
+        @warn "Δt does not divide final_time − initial_time: the run stops at the last whole step, short of final_time; time_points reflect the snapshots actually taken" requested_final_time = tf last_step_time = t0 + steps * Δt last_snapshot
+    else
+        dropped = steps - num_saves * save_every
+        @warn "save_interval does not divide the evolution: the last $dropped step(s) ($(dropped * Δt) fm) are not in the returned history; time_points reflect the snapshots actually taken" requested_final_time = tf last_snapshot
+    end
+    return range(t0, last_snapshot, length = num_saves + 1)
 end
 
 """
