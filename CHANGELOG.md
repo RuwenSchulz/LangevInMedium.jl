@@ -69,6 +69,11 @@ before them are not comparable to outputs produced after.
   copyright holder is unchanged and holds all of the code (no third-party source is vendored).
 
 ### Fixed
+- `_snapshot_times` returned `range(t0, tf)` whenever the steps divided by `save_every`, also when
+  Δt does not divide `tf − t0`. The run then stops at the last whole step, short of `tf`, and the time axis was
+  stretched (`t0 = 0, tf = 1.05, Δt = 0.1`, save every 5: `[0, 0.525, 1.05]` for snapshots at 0, 0.5, 1.0). It
+  now returns the true times and warns. Windows that divide are bit-identical, including every DPM window in the
+  store (patrol 2026-11-06, F37).
 - **`test/bitid_production_paths.jl` could not fail.** `nfail += 1` inside the top-level `for` made a
   soft-scope local, so a diff line still ended in "BIT-IDENTICAL" and exit 0. Now `global`. Every
   hash matched when this was found, so no earlier verdict changes.

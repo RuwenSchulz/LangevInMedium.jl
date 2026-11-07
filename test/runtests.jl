@@ -101,6 +101,17 @@ const DST     = 0.11634
         rec = Test.collect_test_logs(() -> ST(0.4, 1.4, 1e-3, 999, 500, 1))[1][1]
         @test rec.kwargs[:requested_final_time] == 1.4
         @test isapprox(rec.kwargs[:last_snapshot], 0.9; rtol = 1e-12)
+        # Patrol F37, 2026-11-06. steps % save_every == 0 is not enough: Δt = 0.1 does not divide 1.05,
+        # _step_count floors to 10 steps, and the old branch returned [0, 0.525, 1.05] for snapshots
+        # taken at 0, 0.5, 1.0. Now the true times, and a warning naming the last step.
+        tp = @test_logs (:warn, r"does not divide") ST(0.0, 1.05, 0.1, 10, 5, 2)
+        @test length(tp) == 3 && isapprox(collect(tp), [0.0, 0.5, 1.0]; rtol = 1e-12)
+        rec = Test.collect_test_logs(() -> ST(0.0, 1.05, 0.1, 10, 5, 2))[1][1]
+        @test rec.kwargs[:requested_final_time] == 1.05
+        @test isapprox(rec.kwargs[:last_step_time], 1.0; rtol = 1e-12)
+        # … while a window that divides up to representation error keeps the historical range, silently
+        # (1.4 − 0.4 = 0.9999999999999999; _step_count gives 1000)
+        @test (@test_logs ST(0.4, 1.4, 1e-3, 1000, 500, 2)) === range(0.4, 1.4, length = 3)
     end
 
     @testset "effective_DsT prescription (const / linear)" begin
