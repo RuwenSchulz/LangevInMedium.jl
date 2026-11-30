@@ -1,6 +1,5 @@
-# === simulate_gpu_wrapper.jl ===
-# Included into `Simulate` by the Requires hook once CUDA is loaded: defines the GPU kernels, the
-# GPU driver and the `simulate_ensemble_bulk(::GPUBackend, …)` method.
+# Included into `Simulate` by the Requires hook once CUDA is loaded. Defines the GPU kernels, the GPU driver and
+# the `simulate_ensemble_bulk(::GPUBackend, …)` method.
 
 include("kernels_gpu.jl")
 include("simulate_gpu.jl")
@@ -9,10 +8,10 @@ using ..Backends: GPUBackend
 """
     simulate_ensemble_bulk(::GPUBackend, r_grid, p_grid, density, T_field, v_field, (xgrid, tgrid); kwargs...)
 
-CUDA twin of the CPU method (same keywords, same algorithm, same return shape) with the GPU-only
-extras `freezeout_capture`, `freezeout_interp`, `integrator_mode` and `verbose`. Sampling and the
-p_z completion run on the host; the per-step kernels and the snapshot history live on the device
-and are downloaded once at the end. Only `:langevin` and `:rta` collision modes.
+CUDA version of the CPU method, with the same keywords, algorithm and return values, and the additional
+keywords `freezeout_capture`, `freezeout_interp`, `integrator_mode` and `verbose`. Sampling and the p_z
+row are done on the host. The kernels and the snapshot history live on the device, and the history is
+copied to the host at the end.
 """
 function Simulate.simulate_ensemble_bulk(
     backend::GPUBackend,
@@ -49,8 +48,8 @@ function Simulate.simulate_ensemble_bulk(
     freezeout_capture::Bool = false,
     freezeout_interp::Bool = true,
     integrator_mode::Int = 0,
-    relativistic::Bool = true,  # drag: rel ·m/E (Jüttner) vs non-rel ηD (Maxwell)
-    momentum_dimensions::Int = 0,   # p_z on the transverse plane (3 with dimensions=2); utils.jl note
+    relativistic::Bool = true,  # true: drag η_D·m/E (Jüttner), false: η_D (Maxwell)
+    momentum_dimensions::Int = 0,   # 0: = dimensions; 3 with dimensions = 2 adds p_z (utils.jl)
     bjorken_redshift::Bool = false,
     bjorken_frame::Symbol = :lrf,
     proper_time_kicks::Bool = false,

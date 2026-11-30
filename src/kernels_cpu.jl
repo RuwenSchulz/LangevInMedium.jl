@@ -5,7 +5,6 @@ using ..Constants: fmGeV
 using ..Transport: eval_tau_n_spline
 using ..KappaLaws: KappaTable, kappa_step!
 
-# === Exported Symbols ===
 export interpolate_2d_cpu,
     interpolate_3d_cpu,
        kernel_boost_to_rest_frame_cpu!,
@@ -22,17 +21,15 @@ export interpolate_2d_cpu,
        kernel_save_positions_cpu!,
        kernel_set_to_fluid_velocity_cpu!
 
-
 """
-    interpolate_2d_cpu
+    interpolate_2d_cpu(x, y, values, xi, yi)
 
-Bilinear lookup of a tabulated field `values[i, j]` on `(x[i], y[j])` at `(xi, yi)`. The query point is clamped to the table (edge value outside it) — extrapolating gave `T < 0` and `|v| > 1` once particles left the grid. Degenerate cells (`x1 == x0`) return the node value.
+Bilinear lookup of a tabulated field `values[i, j]` on `(x[i], y[j])` at `(xi, yi)`. The query point
+is clamped to the table, so a point outside it reads the edge value. Degenerate cells (`x1 == x0`)
+return the node value.
 """
 function interpolate_2d_cpu(x, y, values, xi, yi)
-    # Clamp query points to the tabulated domain.
-    # The old code clamped *indices* but still extrapolated when xi/yi were
-    # outside the grid, which can create unphysical values (e.g. |v|>1) and
-    # lead to NaNs in Lorentz factors.
+    # Clamp to the table. Extrapolating can give T < 0 or |v| > 1 and then NaN in γ.
     xi = clamp(xi, first(x), last(x))
     yi = clamp(yi, first(y), last(y))
 
@@ -60,12 +57,9 @@ function interpolate_2d_cpu(x, y, values, xi, yi)
 end
 
 """
-    _bg_scalar(xgrid, ygrid, tgrid, field, x, y, r, t)
+    _bg_flowmag(xgrid, ygrid, tgrid, Vfield, VxField, VyField, x, y, r, t)
 
-Read a tabulated scalar of the background (temperature, or a flow magnitude) at a particle.
-`ygrid === nothing` is the shipped radial table `field[r, t]`; otherwise `field[x, y, t]` is a
-genuine function of the transverse plane. Keeping this in one place is what stops the two
-conventions drifting apart across the six kernels that read a background.
+Flow magnitude at a particle: the radial table `Vfield[r, t]`, or `|(v^x, v^y)|` on a 2-D background.
 """
 @inline function _bg_flowmag(xgrid, ygrid, tgrid, Vfield, VxField, VyField, x, y, r, t)
     if VxField === nothing
@@ -79,11 +73,10 @@ end
 """
     _proper_time_dil_2d(xgrid, ygrid, tgrid, VxField, VyField, x, y, t, k1, k2, Estar)
 
-The proper-time dilation E*/E_lab = 1/(γ(1 + v⃗·k⃗/E*)) on a 2-D background: the flow is the vector
-(v^x, v^y) at the particle, (k1, k2) the rest-frame transverse momentum, `Estar` the full rest-frame
-energy. The radial path keeps its |v|·k·r̂ form, which is this quantity when the flow points along r̂.
-|v| is clamped at 0.999999 by scaling the vector, as the radial path clamps the magnitude.
-Added 2026-09-24 (IDEAS I-64); the GPU twin is `_proper_time_dil_2d_cuda`.
+The proper-time dilation E*/E_lab = 1/(γ(1 + v⃗·k⃗/E*)) on a 2-D background. The flow is the vector
+(v^x, v^y) at the particle, (k1, k2) the rest-frame transverse momentum and `Estar` the full
+rest-frame energy. The radial path uses |v|·k·r̂, which is the same quantity when the flow points
+along r̂. |v| is clamped at 0.999999 by scaling the vector. GPU twin: `_proper_time_dil_2d_cuda`.
 """
 @inline function _proper_time_dil_2d(xgrid, ygrid, tgrid, VxField, VyField, x, y, t, k1, k2, Estar)
     vx = interpolate_3d_cpu(xgrid, ygrid, tgrid, VxField, x, y, t)
@@ -98,6 +91,12 @@ Added 2026-09-24 (IDEAS I-64); the GPU twin is `_proper_time_dil_2d_cuda`.
     return 1.0 / (den > 1e-6 ? den : 1e-6)
 end
 
+"""
+    _bg_scalar(xgrid, ygrid, tgrid, field, x, y, r, t)
+
+Background scalar at a particle: the radial table `field[r, t]` if `ygrid === nothing`, otherwise
+`field[x, y, t]`.
+"""
 @inline function _bg_scalar(xgrid, ygrid, tgrid, field, x, y, r, t)
     return ygrid === nothing ? interpolate_2d_cpu(xgrid, tgrid, field, r, t) :
                                interpolate_3d_cpu(xgrid, ygrid, tgrid, field, x, y, t)
@@ -106,18 +105,12 @@ end
 """
     _axis_cell(a, q) -> (i, i_next, weight)
 
-Locate `q` on the tabulated axis `a`: the node below it, its neighbour, and the blend weight.
-Clamps to the table (never extrapolates) and treats a length-1 axis -- a t-independent or
-y-independent background is naturally handed in as a single slice -- by returning the node twice
-with weight 0, where `length(a) - 1` would otherwise make `clamp(i, 1, 0)` throw.
+Locate `q` on the axis `a`: the node below it, its neighbour and the blend weight. The query is
+clamped to the table. A length-1 axis returns its node twice with weight 0, so a background that
+does not depend on one coordinate can be passed as a single slice.
 
-Pitfall: top-level on purpose. This began as a closure inside `interpolate_3d_cpu`, and its local `i`
-then shared the enclosing function's `i` (Julia boxes a variable assigned in both scopes when it
-is not a parameter of the inner function). The third call therefore overwrote the x-index before
-the node lookup used it, and the interpolator silently read the wrong cell in x -- exactly the
-closure-capture class the parent repository's house rules record from KA-PRD Fig. 3(d), where an inner `a, b = Tlo, Thi`
-wrote the enclosing bracket. The trilinear-exactness test caught it because a wrong cell is not a
-small error; on a smooth field it would have looked like interpolation error.
+This is a top-level function because a closure inside `interpolate_3d_cpu` would share the variable
+`i` with the enclosing scope and overwrite the x index.
 """
 @inline function _axis_cell(a, q)
     n = length(a)
@@ -129,20 +122,15 @@ small error; on a smooth field it would have looked like interpolation error.
 end
 
 """
-    interpolate_3d_cpu
+    interpolate_3d_cpu(x, y, t, values, xi, yi, ti)
 
-Trilinear lookup of a tabulated field `values[i, j, k]` on `(x[i], y[j], t[k])` at `(xi, yi, ti)`.
-The (x, y, t) twin of `interpolate_2d_cpu`, for a background that is a genuine function of the
-transverse plane rather than of the radius: `T(x, y, tau)`, `u^x(x, y, tau)`, `u^y(x, y, tau)`.
+Trilinear lookup of a tabulated field `values[i, j, k]` on `(x[i], y[j], t[k])`, for a background
+that depends on the transverse plane: `T(x, y, τ)`, `u^x(x, y, τ)`, `u^y(x, y, τ)`.
 
-Conventions are deliberately identical to the 2-D version and not re-derived: query points are
-clamped to the table (extrapolating gave `T < 0` and `|v| > 1` once particles left the grid),
-`searchsortedlast` locates the cell, and a degenerate axis (`x1 == x0`) contributes its node value.
-Keeping them identical is what makes the reduction test meaningful — on a field with no y
-dependence this returns `interpolate_2d_cpu` to within a rounding of the y-blend -- not bit for
-bit, because `c*(1-yd) + c*yd` re-rounds even when the two nodes are equal. `test_background3d.jl`
-asserts agreement at that level (a few ulp) rather than exact equality, which is the strongest
-claim the arithmetic actually supports.
+The conventions are those of `interpolate_2d_cpu`: clamped queries, the cell from
+`searchsortedlast`, and the node value on a degenerate axis. On a field without y dependence the
+result agrees with `interpolate_2d_cpu` to a few ulp (the y blend rounds once more), which
+`test_background3d.jl` checks.
 """
 function interpolate_3d_cpu(x, y, t, values, xi, yi, ti)
     i, ip, xd = _axis_cell(x, xi)
@@ -170,32 +158,27 @@ end
 """
     kernel_boost_to_rest_frame_cpu!
 
-Boost every particle's momentum from the lab into the local fluid rest frame at its own `(r, t_now = step·Δt + t0)`: a Lorentz boost along r̂ by the interpolated radial flow `v` (clamped below 1), or, with `relativistic = false`, the Galilean `p∥ −= m·v`. `radial_mode`: `momenta` holds `p_r` only. `V2Evolution`/`psi2` modulate `v` azimuthally. Particles at `r < eps` are left alone (r̂ undefined).
+Boost every particle's momentum from the lab into the local fluid rest frame at its own
+`(r, t_now = step·Δt + t0)`: a Lorentz boost along the flow with the interpolated velocity `v`
+(clamped below 1), or with `relativistic = false` the Galilean `p∥ −= m·v`. In `radial_mode`
+`momenta` holds `p_r` only. `V2Evolution`/`psi2` modulate `v` in azimuth. Particles at `r < eps` are
+left alone because r̂ is undefined there.
 """
 function kernel_boost_to_rest_frame_cpu!(
     momenta, positions, xgrid, tgrid, VelocityEvolution,
     m, N, step, Δt, t0;
     radial_mode::Bool = false,
     V2Evolution = nothing, psi2::Float64 = 0.0,
-    # --- 2-D background (optional). Absent => the shipped radial path, untouched. ---
-    # Supply ygrid plus u^x(x,y,t), u^y(x,y,t) tables and the flow is read as a vector at the
-    # particle's own (x, y) instead of a magnitude along r-hat. Everything else about the boost is
-    # unchanged: the same Lorentz transformation, with the direction and magnitude taken from a
-    # vector field rather than from r-hat. Mutually exclusive with V2Evolution, which is an ad-hoc
-    # stand-in for the same anisotropy -- using both would count it twice.
+    # 2-D background (optional): with ygrid and the u^x(x, y, t), u^y(x, y, t) tables the flow is
+    # read as a vector at the particle's (x, y) instead of a magnitude along r̂. Not together with
+    # V2Evolution, which models the same anisotropy.
     ygrid = nothing, VxField = nothing, VyField = nothing,
-    # relativistic = false makes the frame change Galilean: p*∥ = p∥ − m·v with v the flow field
-    # read as a velocity (no γ, no E, no clamp — the non-relativistic class puts no bound on H·r).
-    # This is what makes `relativistic = false` the actual exactly solvable process rather than the
-    # O(T/M) hybrid documented above kernel_boost_to_lab_frame_cpu!. Default true is bit-identical
-    # to the old behaviour.
+    # false: the Galilean frame change p*∥ = p∥ − m·v, with no γ, no E and no clamp on v.
     relativistic::Bool = true
     )
     @inbounds for i in 1:N
-        # --- compute current proper time ---
         t_now = step * Δt + t0
 
-        # --- compute radius r ---
         r2 = 0.0
         for d in 1:size(positions, 1)
             r2 += positions[d, i]^2
@@ -205,35 +188,29 @@ function kernel_boost_to_rest_frame_cpu!(
             continue
         end
 
-        # --- local fluid velocity: magnitude v and the unit vector it points along ---
+        # local fluid velocity: magnitude v and unit vector (dirx, diry)
         local v::Float64, dirx::Float64, diry::Float64
         if VxField !== nothing
             vx = interpolate_3d_cpu(xgrid, ygrid, tgrid, VxField, positions[1, i], positions[2, i], t_now)
             vy = interpolate_3d_cpu(xgrid, ygrid, tgrid, VyField, positions[1, i], positions[2, i], t_now)
             v = sqrt(vx*vx + vy*vy)
-            v < eps() && continue          # no flow here, nothing to boost
+            v < eps() && continue          # no flow, nothing to boost
             dirx = vx / v; diry = vy / v
         else
-            # --- local radial fluid velocity ---
             v = interpolate_2d_cpu(xgrid, tgrid, VelocityEvolution, r, t_now)
-            # optional m=2 azimuthal modulation of the radial-flow magnitude (elliptic flow v2):
-            # v→v·(1+2 v2(r,t) cos2(φ−Ψ₂)).  Default (V2Evolution=nothing) ⇒ byte-identical radial flow.
+            # optional m = 2 modulation of the radial flow: v → v(1 + 2 v2(r, t) cos 2(φ − Ψ₂))
             if V2Evolution !== nothing && size(positions, 1) >= 2
                 v2m = interpolate_2d_cpu(xgrid, tgrid, V2Evolution, r, t_now)
                 φ = atan(positions[2, i], positions[1, i])
                 v *= (1.0 + 2.0 * v2m * cos(2.0 * (φ - psi2)))
             end
-            # radial_mode carries one position row, so positions[2, .] is out of bounds
-            # there. It used to be unreachable because r-hat was formed inside the
-            # Cartesian branch; hoisting the direction to the top of the loop exposed it.
-            # The CPU read it under @inbounds and silently used a garbage value that
-            # radial mode never consumes; the GPU bounds-checked and threw.
+            # radial_mode has one position row, so positions[2, i] does not exist there
             dirx = positions[1, i] / r
             diry = size(positions, 1) >= 2 ? positions[2, i] / r : 0.0
         end
 
         if !relativistic
-            # Galilean: subtract the flow momentum m·v along r̂ and be done.
+            # Galilean: subtract the flow momentum m·v
             if radial_mode
                 momenta[1, i] -= m * v
             else
@@ -243,13 +220,13 @@ function kernel_boost_to_rest_frame_cpu!(
             continue
         end
 
-        # Guard against superluminal values due to numerical noise.
+        # guard against |v| ≥ 1 from the table
         vmax = sqrt(1.0 - 1e-12)
         v = clamp(v, -vmax, vmax)
         v2 = v * v
         γ  = 1.0 / sqrt(1.0 - v2 + 1e-10)
 
-        # --- particle energy ---
+        # particle energy
         p2 = 0.0
         for d in 1:size(momenta, 1)
             p2 += momenta[d, i]^2
@@ -258,32 +235,25 @@ function kernel_boost_to_rest_frame_cpu!(
 
         if radial_mode
             VxField === nothing || error("radial_mode is incompatible with a 2-D background: p_r alone cannot represent a boost along a non-radial flow")
-            # ==================================
-            # 🟣 Radial mode (1D momentum)
-            # ==================================
+            # radial mode: p_r only
             momenta[1, i] = γ * (momenta[1, i] - v * E)
 
         else
-            # ==================================
-            # Cartesian mode (2D or 3D)
-            # ==================================
+            # Cartesian mode
             if size(positions, 1) < 2
                 error("Cartesian boost requires at least 2D positions")
             end
 
-            # decompose along the flow direction (r-hat in the radial case)
+            # decompose along the flow direction (r̂ on a radial background)
             rhatx, rhaty = dirx, diry
 
-            # Decompose momentum into parallel/perpendicular
             px, py = momenta[1, i], momenta[2, i]
             p_parallel = px * rhatx + py * rhaty
             p_perp_x = px - p_parallel * rhatx
             p_perp_y = py - p_parallel * rhaty
 
-            # Lorentz boost along radial direction
             p_parallel_new = γ * (p_parallel - v * E)
 
-            # Reconstruct boosted momentum components
             momenta[1, i] = p_parallel_new * rhatx + p_perp_x
             momenta[2, i] = p_parallel_new * rhaty + p_perp_y
         end
@@ -291,36 +261,23 @@ function kernel_boost_to_rest_frame_cpu!(
     return nothing
 end
 
-# History: until 2026-08-15 the boosts were Lorentz boosts for every run — `relativistic=false`
-# switched only the streaming velocity and the kick, making a "non-relativistic" run a kinematic
-# hybrid at O(T/M): boosting back after an LRF kick hands the particle a mean momentum
-# gamma*v*<E> ≈ M*v*(1 + T/M), so the cloud was advected ~T/M faster than the flow (measured: its
-# sigma_xx outgrew the exact Galilean covariance solution by 21% by tau = 10 fm/c on the
-# stages4_cf3nr_t6 background, T/M = 0.12), and the recorded plateau landed between the Galilean
-# and boosted readings of the exact class. The `relativistic` kwarg on both boost kernels now fixes
-# this: false ⇒ Galilean p∥ ∓ m·v. Every NR product generated BEFORE this date carries the hybrid
-# and must not be compared to the solvable class at the sub-percent level below z ~ 15.
 """
     kernel_boost_to_lab_frame_cpu!
 
-Inverse of `kernel_boost_to_rest_frame_cpu!` at the same `(r, t_now)`: rest-frame momenta back to the lab. Called once at t0 on the sampled (rest-frame) initial momenta and after every momentum update. Same switches (`relativistic`, `radial_mode`, `V2Evolution`).
+Inverse of `kernel_boost_to_rest_frame_cpu!` at the same `(r, t_now)`: rest-frame momenta back to the
+lab. Called once at t0 on the sampled rest-frame momenta and after every momentum update. Same
+switches (`relativistic`, `radial_mode`, `V2Evolution`).
 """
 function kernel_boost_to_lab_frame_cpu!(
     momenta, positions, xgrid, tgrid, VelocityEvolution,
     m, N, step, Δt, t0;
     radial_mode::Bool = false,
     V2Evolution = nothing, psi2::Float64 = 0.0,
-    # --- 2-D background (optional). Absent => the shipped radial path, untouched. ---
-    # Supply ygrid plus u^x(x,y,t), u^y(x,y,t) tables and the flow is read as a vector at the
-    # particle's own (x, y) instead of a magnitude along r-hat. Everything else about the boost is
-    # unchanged: the same Lorentz transformation, with the direction and magnitude taken from a
-    # vector field rather than from r-hat. Mutually exclusive with V2Evolution, which is an ad-hoc
-    # stand-in for the same anisotropy -- using both would count it twice.
+    # 2-D background (optional), as in kernel_boost_to_rest_frame_cpu!
     ygrid = nothing, VxField = nothing, VyField = nothing,
-    relativistic::Bool = true          # false ⇒ Galilean: p∥ += m·v, see rest-frame kernel
+    relativistic::Bool = true          # false: Galilean, p∥ += m·v
     )
     @inbounds for i in 1:N
-        # --- compute radius ---
         r2 = 0.0
         for d in 1:size(positions, 1)
             r2 += positions[d, i]^2
@@ -331,29 +288,23 @@ function kernel_boost_to_lab_frame_cpu!(
         end
 
         t_now = step * Δt + t0
-        # --- local fluid velocity: magnitude v and the unit vector it points along ---
+        # local fluid velocity: magnitude v and unit vector (dirx, diry)
         local v::Float64, dirx::Float64, diry::Float64
         if VxField !== nothing
             vx = interpolate_3d_cpu(xgrid, ygrid, tgrid, VxField, positions[1, i], positions[2, i], t_now)
             vy = interpolate_3d_cpu(xgrid, ygrid, tgrid, VyField, positions[1, i], positions[2, i], t_now)
             v = sqrt(vx*vx + vy*vy)
-            v < eps() && continue          # no flow here, nothing to boost
+            v < eps() && continue          # no flow, nothing to boost
             dirx = vx / v; diry = vy / v
         else
-            # --- local fluid velocity ---
             v = interpolate_2d_cpu(xgrid, tgrid, VelocityEvolution, r, t_now)
-            # optional m=2 azimuthal modulation (elliptic flow); must match the rest-frame boost so the
-            # round-trip is exact when no diffusion.  Default (nothing) ⇒ unchanged radial flow.
+            # optional m = 2 modulation, the same as in the rest-frame boost
             if V2Evolution !== nothing && size(positions, 1) >= 2
                 v2m = interpolate_2d_cpu(xgrid, tgrid, V2Evolution, r, t_now)
                 φ = atan(positions[2, i], positions[1, i])
                 v *= (1.0 + 2.0 * v2m * cos(2.0 * (φ - psi2)))
             end
-            # radial_mode carries one position row, so positions[2, .] is out of bounds
-            # there. It used to be unreachable because r-hat was formed inside the
-            # Cartesian branch; hoisting the direction to the top of the loop exposed it.
-            # The CPU read it under @inbounds and silently used a garbage value that
-            # radial mode never consumes; the GPU bounds-checked and threw.
+            # radial_mode has one position row, so positions[2, i] does not exist there
             dirx = positions[1, i] / r
             diry = size(positions, 1) >= 2 ? positions[2, i] / r : 0.0
         end
@@ -373,7 +324,7 @@ function kernel_boost_to_lab_frame_cpu!(
         v2 = v * v
         γ  = 1.0 / sqrt(1.0 - v2 + 1e-10)
 
-        # --- particle energy in LRF ---
+        # particle energy in the rest frame
         p2 = 0.0
         for d in 1:size(momenta, 1)
             p2 += momenta[d, i]^2
@@ -381,32 +332,26 @@ function kernel_boost_to_lab_frame_cpu!(
         E = sqrt(p2 + m^2)
 
         if radial_mode
-            # ======================================
-            # 🟣 Radial mode (1D evolution)
-            # ======================================
+            # radial mode: p_r only
             momenta[1, i] = γ * (momenta[1, i] + v * E)
 
         else
-            # ======================================
-            # Cartesian mode (2D, rotation invariant)
-            # ======================================
+            # Cartesian mode
             if size(positions, 1) < 2
                 error("Cartesian boost requires at least 2D positions")
             end
 
-            # decompose along the flow direction (r-hat in the radial case)
+            # decompose along the flow direction (r̂ on a radial background)
             rhatx, rhaty = dirx, diry
 
-            # Decompose momentum along / perpendicular to radial direction
             px, py = momenta[1, i], momenta[2, i]
             p_parallel = px * rhatx + py * rhaty
             p_perp_x = px - p_parallel * rhatx
             p_perp_y = py - p_parallel * rhaty
 
-            # Lorentz boost back to lab frame (sign flip vs. rest frame)
+            # opposite sign to the rest-frame boost
             p_parallel_new = γ * (p_parallel + v * E)
 
-            # Recombine momentum vector
             momenta[1, i] = p_parallel_new * rhatx + p_perp_x
             momenta[2, i] = p_parallel_new * rhaty + p_perp_y
         end
@@ -417,23 +362,24 @@ end
 """
     kernel_compute_all_forces_cpu!
 
-Per-particle drag and noise of the exact Ornstein–Uhlenbeck step in the rest frame. Reads `T(r, t)`, the drag time `τ_drag(T)` from the spline `(tau_Tmin, tau_invdT, tau_vals)` built by `build_tau_drag_spline` (not the current time), sets `η_D = 1/τ_drag`, `κ = 2MT/τ_drag`, and with `η_eff = η_D·M/E` (`relativistic`) or `η_D` writes `deterministic_terms = (e^{−η_eff Δt} − 1)·p` and `stochastic_terms = √κ·√((1−a²)/(2η_eff Δt))·ξ`, so that a step of `kernel_update_momenta_LRF_cpu!` reproduces the OU stationary variance
-`κ/(2η_eff)` exactly, at any Δt, per component.
+Drag and noise of the exact Ornstein–Uhlenbeck step in the rest frame, per particle.
 
-That variance is `MT` only in the Galilean branch. With `relativistic = true`, η_eff = η_D·M/E
-carries the particle's own energy, so `κ/(2η_eff) = 2MTη_D/(2η_D M/E) = T·E_LRF` — the relativistic
-equipartition ⟨p_i²⟩ = T⟨E⟩ of the Jüttner, not the Maxwell `MT`. And it is exact only at frozen E:
-E is re-read at the start of each step while the true process changes it during the step, which is
-where the pre-point O(ηΔt) bias on ⟨p²⟩ documented in docs/NOTES.md "Known biases and limits" (≈ −1 % at
-ηΔt = 0.1, measured by `bench_physics_gates.jl` gate (d)) comes from. The Galilean branch has no
-such bias because η_eff is momentum-independent there — the propagator is genuinely exact.
+The kernel reads `T(r, t)` and the drag time `τ_drag(T)` from the spline
+`(tau_Tmin, tau_invdT, tau_vals)` built by `build_tau_drag_spline`. It sets `η_D = 1/τ_drag`,
+`κ = 2MT/τ_drag` and `η_eff = η_D·M/E` (`relativistic`) or `η_D`, and writes
 
-`radial_mode` uses the Euler form with noise projected along p̂. That projection is currently a
-No-op: `kL == kT == √κ` (isotropic noise, one free coefficient), so
-`(kL−kT)p̂_d p̂_j ξ_j + kT δ_dj ξ_j` collapses to `kT·ξ[d, i]` identically, and `p_mags`, `p_units`
-and `random_directions` are computed for it but cannot change the answer. The structure is kept
-because it is where a longitudinal/transverse split (κ_L ≠ κ_T) would go. (That split now
-exists as `kappa_law`, in its own kernel `kernel_compute_forces_kappa_*!`; this one is unchanged.)
+    deterministic_terms = (a − 1)·p,                         a = e^{−η_eff Δt}
+    stochastic_terms    = √κ·√((1 − a²)/(2η_eff Δt))·ξ
+
+so that `kernel_update_momenta_LRF_cpu!` reproduces the stationary variance `κ/(2η_eff)` at any Δt.
+In the Galilean branch this is `MT`. With `relativistic = true` it is `T·E`, the equipartition
+⟨p_i²⟩ = T⟨E⟩ of the Jüttner distribution, at fixed E. Since E is read at the start of the step, the
+relativistic branch has an O(ηΔt) bias on ⟨p²⟩ (docs/NOTES.md, "Known biases and limits"). The
+Galilean branch has none.
+
+`radial_mode` uses the Euler form. The noise there is isotropic (`kL == kT == √κ`), so `p_mags`,
+`p_units` and `random_directions` do not affect the result. Anisotropic diffusion is the separate
+kernel `kernel_compute_forces_kappa_cpu!`.
 """
 function kernel_compute_all_forces_cpu!(
     Tfield, xgrid, tgrid,
@@ -443,38 +389,27 @@ function kernel_compute_all_forces_cpu!(
     ξ, deterministic_terms, stochastic_terms,
     Δt, m, random_directions,
     dimensions, N, step, t0, DsT;
-    # --- 2-D background (optional). Absent => the shipped radial tables, untouched. ---
+    # 2-D background (optional); otherwise the radial tables
     ygrid = nothing, VxField = nothing, VyField = nothing,
     tau_Tmin::Float64,
     tau_invdT::Float64,
     tau_vals::AbstractVector{<:Real},
     radial_mode::Bool = false,
     relativistic::Bool = true,
-    # 2026-08-25: kick per the particle's proper time. The undilated lab-Δt kick makes the
-    # stationary state on a flowing background f_J/(γ(1+v v_r)) instead of the boosted Jüttner —
-    # a spurious inward ν^r/n ≈ −γ v ⟨v_r²⟩ (the 08-04 "boost case" −0.071 at u^r = 0.5; see
-    # AttractorMomentum FIGURE_REGISTRY and Tex/MaxEntHydro README §engine simultaneity
-    # convention). With `proper_time_kicks = true` the OU attenuation runs over
-    # Δt* = Δt·E*/E_lab = Δt/(γ(1+v·k_r/E*)) — the exact proper-time step — and the exact-OU
-    # noise keeps the stationary variance MT at any Δt. Streaming and boosts are untouched
-    # (geometry is per lab time). Default false = production byte-identical.
+    # Kick over the particle's proper time Δt* = Δt·E*/E_lab = Δt/(γ(1 + v·k_r/E*)). With the lab Δt
+    # the stationary state on a flowing background is f_J/(γ(1 + v·v_r)), which carries a spurious
+    # inward current ν^r/n ≈ −γ v ⟨v_r²⟩. Streaming and boosts stay per lab time. Default false.
     proper_time_kicks::Bool = false,
     Vfield::Union{Nothing,AbstractMatrix} = nothing
  )
-    M = m  # heavy-quark mass (can be parameterized)
-    # proper_time_kicks needs the flow magnitude. On the radial path that is `Vfield`; on a 2-D
-    # background it is derived from the (u^x, u^y) pair, so either source satisfies the guard —
-    # demanding `Vfield` alone would refuse a perfectly well-specified 2-D run.
+    M = m
+    # The flow comes from Vfield on a radial background and from (VxField, VyField) on a 2-D one.
     proper_time_kicks && Vfield === nothing && VxField === nothing &&
         error("kernel_compute_all_forces_cpu!: proper_time_kicks needs the velocity field " *
               "(scalar Vfield on a radial background, or the (VxField, VyField) pair on a 2-D one)")
 
     @inbounds for i in 1:N
-        # --- local temperature ---
-        # ⚡ accumulate in a loop, not `sqrt(sum(positions[:, i].^2))`: the slice and the
-        # broadcast each allocate, and this runs N times per step (measured 160 B/particle/step,
-        # i.e. 160 MB/step at N = 10⁶; the loop form is 9.8× faster). Bit-identical — a leading
-        # `+0.0` is exact and `sum` on a 2/3-element vector adds in the same order.
+        # Radius by an explicit loop: slicing positions[:, i] would allocate for every particle.
         r2_i = 0.0
         for d in 1:size(positions, 1)
             r2_i += positions[d, i]^2
@@ -482,26 +417,17 @@ function kernel_compute_all_forces_cpu!(
         r = sqrt(r2_i)
         T = _bg_scalar(xgrid, ygrid, tgrid, Tfield, positions[1, i],
                        size(positions,1) >= 2 ? positions[2, i] : 0.0, r, step * Δt + t0)
-        # Temperature should be non-negative; clamp to avoid NaNs from T<0.
         T = max(float(T), 0.0)
 
-        # Guard against invalid transport inputs.
         DsT_safe = DsT <= 0 ? 0.0 : DsT
 
-        # --- transport coefficients ---
-        # This is the drag time τ_drag = M·DsT/T² (Transport.tau_drag), supplied as a
-        # precomputed spline in fm by `build_tau_drag_spline`. It is not `tau_n_main3`.
-        # Until 2026-08-02 this comment claimed the spline held the matched τ_n = D_s z K₃/K₂
-        # "the same relaxation time as the MIS-hydro side" — and it did, which is precisely the
-        # bug: τ_n is the diffusion-current time, and using it as 1/η_D applied K₃/K₂ once too
-        # often, so the realised D_s was K₃/K₂ (1.26-1.74×) larger than the DsT label.
-        # The hydro τ_n is a derived consequence here, not an input: with this drag the ℓ=1
-        # mode decays at η_D·K₂/K₃, i.e. exactly Fluidum's τ_diffusion_hadron. See `tau_drag`.
+        # τ_drag = M·DsT/T² from the drag spline (fm). This is the drag time, not tau_n_main3. The
+        # current time follows from it, because the ℓ = 1 mode decays at η_D·K₂/K₃ (see `tau_drag`).
         τ_drag = DsT_safe == 0.0 ? 0.0 : eval_tau_n_spline(T, tau_Tmin, tau_invdT, tau_vals)
 
-        # Einstein / fluctuation-dissipation, both from the same drag:
-        #   ηD = 1/τ_drag        [1/fm]      ⇒  D_s = T/(M ηD) = DsT/T
-        #   κ  = 2 M T / τ_drag  [GeV^2/fm]  ⇒  D_s = 2T²/κ    (Eq. 11 of 2205.07692)
+        # Einstein relation and fluctuation–dissipation, both from the same drag time:
+        #   η_D = 1/τ_drag        [1/fm]       ⇒  D_s = T/(M η_D) = DsT/T
+        #   κ   = 2MT/τ_drag      [GeV²/fm]    ⇒  D_s = 2T²/κ   (Eq. 11 of arXiv:2205.07692)
         ηD = (τ_drag > 0.0 && isfinite(τ_drag)) ? (1.0 / τ_drag) : 0.0
         κ  = (τ_drag > 0.0 && isfinite(τ_drag)) ? ((2.0 * M * T) / τ_drag) : 0.0
         kL = sqrt(κ)
@@ -509,14 +435,10 @@ function kernel_compute_all_forces_cpu!(
 
         ηD_vals[i], kL_vals[i], kT_vals[i] = ηD, kL, kT
 
-        # proper-time dilation of the kick: Δt* = Δt·E*/E_lab = Δt/(γ(1+v·k_r/E*)).
-        # k_r is the LRF radial momentum (p_z ⊥ the transverse boost), E* the full LRF energy.
+        # proper-time dilation; k_r is the rest-frame radial momentum and E* the full rest-frame energy
         dil = 1.0
         if proper_time_kicks && VxField !== nothing
-            # Fixed 2026-09-24 — on a 2-D background the flow is the vector (v^x, v^y), and
-            # E_lab/E* = γ(1 + v⃗·k⃗/E*). The radial branch below takes |v|·k·r̂, which is the same
-            # thing only where the flow points along r̂; on an azimuthal flow it lost the whole
-            # correction and made a spurious outward current (test_flow_direction2d.jl F2).
+            # 2-D background: E_lab/E* = γ(1 + v⃗·k⃗/E*) with the flow vector
             p2_all = 0.0
             for d in 1:dimensions
                 p2_all += momenta[d, i]^2
@@ -544,27 +466,23 @@ function kernel_compute_all_forces_cpu!(
         end
 
         if radial_mode
-            # ==========================================
-            # 🟣 Radial / 1D mode: noise projected along p̂
-            # ==========================================
+            # radial mode: Euler step, noise projected along p̂
             p2_i = 0.0
             for d in 1:size(momenta, 1)
                 p2_i += momenta[d, i]^2
             end
-            p = sqrt(p2_i)                       # loop, not sum(momenta[:, i].^2) — see above
+            p = sqrt(p2_i)
             p_mags[i] = p
 
-            # Unit vector along momentum (or random if p≈0)
+            # unit vector along p, random if p ≈ 0
             for d in 1:dimensions
                 p_units[d, i] = p < eps() ? random_directions[d, i] :
                                               momenta[d, i] / p
             end
 
-            # Relativistic drag: multiply ηD by m/E_LRF so the FP equation
-            # ∂f/∂t = ∂/∂p[(κ/2T)(p/E)f + (κ/2)∂f/∂p] gives Jüttner equilibrium.
-            # κ = 2mT ηD is unchanged; only the attenuation factor changes.
-            E_LRF_r = sqrt(p^2 + M^2)   # p = p_mags[i] is already computed above
-            η_eff_r = relativistic ? ηD * M / E_LRF_r : ηD   # non-rel: momentum-independent drag ⇒ Maxwell
+            # η_eff = η_D·M/E with κ = 2MTη_D makes the Jüttner distribution stationary
+            E_LRF_r = sqrt(p^2 + M^2)
+            η_eff_r = relativistic ? ηD * M / E_LRF_r : ηD   # non-relativistic: constant drag ⇒ Maxwell
 
             for d in 1:dimensions
                 det_term = -η_eff_r * momenta[d, i] * (Δt * dil)
@@ -576,29 +494,24 @@ function kernel_compute_all_forces_cpu!(
                 end
 
                 deterministic_terms[d, i] = det_term
-                # Euler form: noise variance scales with the proper step ⇒ amplitude × √dil
-                # (the update kernel multiplies by √Δt, the lab step).
+                # the noise variance scales with the proper step, hence √dil (the update kernel
+                # multiplies by √Δt)
                 stochastic_terms[d, i]    = sto_term * sqrt(dil)
             end
 
         else
-            # ==========================================
-            # Cartesian mode: independent px, py
-            # ==========================================
-            # Exact OU propagator with relativistic drag η_eff = ηD * m/E_LRF.
-            # κ = 2mT ηD is unchanged; only the attenuation a = exp(-η_eff dt) changes.
-            # This gives Jüttner ∝ exp(-E/T) as the equilibrium (vs Maxwell-Boltzmann
-            # for the plain ηD version).
+            # Cartesian mode: exact OU step with η_eff = η_D·M/E and κ = 2MTη_D, for which the
+            # Jüttner distribution is stationary
             if ηD > 0
                 p2_lrf = 0.0
                 for d in 1:dimensions
                     p2_lrf += momenta[d, i]^2
                 end
                 E_LRF   = sqrt(p2_lrf + M^2)
-                η_eff   = relativistic ? ηD * M / E_LRF : ηD   # non-rel: momentum-independent drag ⇒ Maxwell
-                # attenuation over the proper step Δt·dil; the noise prefactor keeps the lab Δt in
-                # its denominator because the update kernel multiplies by √Δt(lab) — together they
-                # realise the exact-OU stationary variance MT for any Δt and any dil.
+                η_eff   = relativistic ? ηD * M / E_LRF : ηD   # non-relativistic: constant drag ⇒ Maxwell
+                # a uses the proper step Δt·dil. The prefactor keeps the lab Δt in its denominator
+                # because the update kernel multiplies by √Δt. Together they give the stationary
+                # variance κ/(2η_eff) for any Δt and dil.
                 a       = exp(-η_eff * Δt * dil)
                 noise_pref = (Δt > 0 && η_eff > 0) ?
                                  (kT * sqrt((1 - a * a) / (2 * η_eff * Δt))) : 0.0
@@ -627,18 +540,13 @@ function kernel_compute_all_forces_cpu!(
     dimensions, N, step, t0
     )
     for i in 1:N
-        # Compute particle momentum magnitude
         p = sqrt(sum(momenta[:, i] .^ 2))
         p_mags[i] = p
 
-        # Compute unit momentum vectors (with fallback if zero momentum)
+        # unit vector along p, random if p ≈ 0
         for d in 1:dimensions
             p_units[d, i] = p < eps() ? random_directions[d, i] : momenta[d, i] / p
         end
-
-        # Interpolate temperature from space-time field
-
-        # Compute transport coefficients
 
         κ = 2.5 * T^3
         ηD = κ/(2 * T * m)
@@ -646,19 +554,15 @@ function kernel_compute_all_forces_cpu!(
 
         ηD_vals[i], kL_vals[i], kT_vals[i] = ηD, kL, kT
 
-        # Compute force components
         for d in 1:dimensions
-            # Langevin deterministic drag term
             det_term = -ηD * momenta[d, i] * Δt
 
-            # Langevin stochastic term
             sto_term = 0.0
             for j in 1:dimensions
                 sto_term += ((kL - kT) * p_units[d, i] * p_units[j, i] * ξ[j, i] +
-                            kT * (d == j ? 1.0 : 0.0) * ξ[j, i]) 
+                            kT * (d == j ? 1.0 : 0.0) * ξ[j, i])
             end
 
-            # Store computed forces
             deterministic_terms[d, i] = det_term
             stochastic_terms[d, i] = sto_term
         end
@@ -670,12 +574,11 @@ end
         deterministic_terms, stochastic_terms, Δt, m, dimensions, N, step, t0;
         tau_Tmin, tau_invdT, tau_vals, ktab::KappaTable, ...)
 
-The rest-frame step with a momentum-dependent, anisotropic κ_L(p, T), κ_T(p, T) (`kappa_law`;
-kappa_law.jl). A separate kernel on purpose: `kernel_compute_all_forces_cpu!` is not touched, so
-every run without a law is bit-identical by construction. Reads T and τ_drag exactly as that kernel
-does, sets κ₀ = 2MT/τ_drag, and hands the particle to `kappa_step!` (shared with the GPU). Same
-`proper_time_kicks` dilation as the constant-κ kernel; the Cartesian path only (the drivers refuse
-radial mode and `relativistic = false` with a law).
+The rest-frame step with a momentum-dependent, anisotropic κ_L(p, T), κ_T(p, T) (`kappa_law`,
+kappa_law.jl). Reads T and τ_drag as `kernel_compute_all_forces_cpu!` does, sets κ₀ = 2MT/τ_drag and
+passes the particle to `kappa_step!`, which the GPU shares. The proper-time dilation is the same as
+in the constant-κ kernel. Cartesian path only; the drivers refuse radial mode and
+`relativistic = false` with a law.
 """
 function kernel_compute_forces_kappa_cpu!(
     Tfield, xgrid, tgrid,
@@ -740,7 +643,8 @@ end
 """
     kernel_update_momenta_LRF_cpu!
 
-`p += deterministic + √Δt·stochastic` for the `dimensions` momentum rows — the second half of the OU step prepared by `kernel_compute_all_forces_cpu!`.
+`p += deterministic + √Δt·stochastic` for the `dimensions` momentum rows: the second half of the OU
+step prepared by `kernel_compute_all_forces_cpu!`.
 """
 function kernel_update_momenta_LRF_cpu!(
     momenta, deterministic_terms, stochastic_terms,
@@ -755,18 +659,18 @@ function kernel_update_momenta_LRF_cpu!(
     return nothing
 end
 
-# === Bjorken redshift of the longitudinal momentum (boost-invariant background, u^η = 0) ===
-# A particle of rapidity y at space-time rapidity η carries p_z' = m_T sinh(y−η) in the local
-# longitudinally-comoving frame, and dη/dτ = tanh(y−η)/τ along its free path, so
-#     dp_z'/dτ = −m_T cosh(y−η)·tanh(y−η)/τ = −p_z'/τ        (exact, no small-angle step)
-# between kicks. The midrapidity ensemble is statistically the ensemble co-moving with one cell,
-# so the rule is applied to every particle's p_z row in the LRF: p_z ← p_z·τ_a/τ_b over the step
-# τ_a = t0+(step−1)Δt → τ_b = τ_a+Δt. This is the longitudinal work term of θ = 1/τ + ∇_⊥·u_⊥
-# that a 2-D momentum run omits. Operator-split from the OU kick at O(Δt²).
+# --- Bjorken redshift of the longitudinal momentum (boost-invariant background, u^η = 0) ---
+# A particle of rapidity y at space-time rapidity η has p_z* = m_T sinh(y − η) in the frame comoving
+# with the Bjorken flow, and dη/dτ = tanh(y − η)/τ along its free path, so between kicks
+#     dp_z*/dτ = −m_T cosh(y − η)·tanh(y − η)/τ = −p_z*/τ.
+# The kernel applies p_z ← p_z·τ_a/τ_b over the step τ_a = t0 + (step − 1)Δt → τ_b = τ_a + Δt. The
+# splitting from the OU kick is accurate to O(Δt²).
 """
     kernel_bjorken_redshift_cpu!
 
-Longitudinal free-streaming of a boost-invariant system between kicks: `p_z ← p_z·τ_a/(τ_a + Δt)` on row `pz_row`, with `τ_a = t0 + (step−1)Δt`. Exact telescoping `⟨p_z²⟩ ∝ 1/τ²` (tested).
+Longitudinal free streaming of a boost-invariant system between kicks: `p_z ← p_z·τ_a/(τ_a + Δt)` on
+row `pz_row`, with `τ_a = t0 + (step−1)Δt`. Over many steps the factors telescope to
+`⟨p_z²⟩ ∝ 1/τ²`.
 """
 function kernel_bjorken_redshift_cpu!(momenta, pz_row::Int, step, Δt, t0, N)
     τa = t0 + (step - 1) * Δt
@@ -778,33 +682,21 @@ function kernel_bjorken_redshift_cpu!(momenta, pz_row::Int, step, Δt, t0, N)
     return nothing
 end
 
-# === Spacetime rapidity: the missing third position row ==========================================
-# The package stores two position rows (x, y) but three momentum rows, and the position kernel
-# already sums all three into E. The row that closes that asymmetry is eta_s, Milne's longitudinal
-# coordinate, whose streaming equation is the transverse one with the metric's 1/tau:
-#
-#     dx_perp/dtau = p_perp/E*          (kernel_update_positions_cpu!, the loop over `dimensions`)
-#     d eta_s/dtau = (1/tau)(p_z*/E*)   (here)
-#
-# eta_s is cyclic — nothing in the dynamics reads it (that is exactly why it could be dropped, and
-# why tau*p_z* is conserved by Noether, i.e. the Bjorken redshift). It is a passenger: written,
-# never read, so switching it on cannot move any other number. With it,
-#
-#     y_lab = eta_s + atanh(p_z*/E*)
-#
-# and, because K = Delta eta_s + y*(freeze-out) is independent of eta_s(tau0) by construction,
-# dN/dy = rho(eta_s) (*) P(K) exactly: one boost-invariant run gives the kernel and any production
-# profile is a convolution afterwards. Measured corr(eta_0, K) = +0.0005 (2026-09-01).
+# --- Space-time rapidity ---
+# The package stores two position rows (x, y) and up to three momentum rows. The longitudinal
+# coordinate is the Milne η_s, which streams like the transverse ones with the metric factor 1/τ:
+#     dx_⊥/dτ = p_⊥/E*          (kernel_update_positions_cpu!)
+#     dη_s/dτ = (1/τ)(p_z*/E*)  (here)
+# η_s is cyclic. Nothing in the dynamics reads it, so tracking it changes no other output. It gives
+# the lab rapidity y_lab = η_s + atanh(p_z*/E*), and since K = Δη_s + y*(freeze-out) does not depend
+# on η_s(τ0), dN/dy = ρ(η_s) ⊛ P(K) for any production profile ρ.
 """
     kernel_accumulate_eta_s_cpu!(eta_s, momenta, m, dlogtau, N, pdim)
 
 One step of `dη_s/dτ = (1/τ)(p_z*/E*)`: `η_s += log(τ_b/τ_a)·p_z*/E*`, with
-`E* = √(m² + Σ_{d≤pdim} p_d²)` — the same mixed-frame energy the position update streams with
-(lab p_⊥, comoving p_z), which is what Milne kinematics calls for.
-
-`dlogtau = log(τ_b/τ_a)` is passed in already evaluated: the `1/τ` factor is then integrated
-exactly across the step and only `p_z*/E*` is frozen, which is strictly better than an Euler
-`Δt/τ` at identical cost (one `log` per step, hoisted out of the particle loop).
+`E* = √(m² + Σ_{d≤pdim} p_d²)`, the energy the position update streams with (lab p_⊥, comoving p_z).
+`dlogtau = log(τ_b/τ_a)` is passed in, so the factor 1/τ is integrated exactly over the step and only
+`p_z*/E*` is held fixed.
 """
 function kernel_accumulate_eta_s_cpu!(eta_s, momenta, m, dlogtau, N, pdim)
     @inbounds for i in 1:N
@@ -817,15 +709,13 @@ function kernel_accumulate_eta_s_cpu!(eta_s, momenta, m, dlogtau, N, pdim)
     return nothing
 end
 
-# === Boltzmann RTA / BGK collision (drop-in replacement for the OU force+update) ===
-# Isotropic local-rest-frame Jüttner magnitude sampler P(p*) ∝ p*^(d-1) exp(-(E-m)/T),
-# by rejection with an exact-mode envelope.  d = number of momentum components
-# (d=1 radial, d=2 the diagnostic's transverse plane, d=3 full).  Mirrors the engine's
-# `_draw_juttner_pstar` (minimal_langevin_from_splines.jl) but generalized in d.
+# --- RTA / BGK collision ---
+# Magnitude of an isotropic rest-frame Jüttner momentum, P(p*) ∝ p*^(d−1) exp(−(E − m)/T), by
+# rejection. d is the number of momentum components (1 radial, 2 transverse plane, 3 full).
 @inline function _draw_juttner_pstar_lib(m::Float64, T::Float64, d::Int)
     T <= 0.0 && return 0.0
     a = d - 1
-    # exact mode of p^a exp(-(E-m)/T): a T E = p² = E²-m² ⇒ E = (aT + √(a²T²+4m²))/2
+    # mode of p^a exp(−(E − m)/T): a T E = p² = E² − m²  ⇒  E = (aT + √(a²T² + 4m²))/2
     E_peak = (a * T + sqrt(a * a * T * T + 4.0 * m * m)) / 2.0
     p_peak = sqrt(max(E_peak * E_peak - m * m, 1e-12))
     gpeak  = (p_peak^a) * exp(-(E_peak - m) / T)          # a==0 ⇒ p_peak=0, gpeak=1 (0^0=1)
@@ -840,59 +730,53 @@ end
     return p_peak
 end
 
-# RTA/BGK momentum update in the LRF: with probability Pcol = clamp(Δt/τn(T_local), 0, 1)
-# re-draw the momentum from an isotropic Jüttner at the local T; otherwise leave it unchanged.
-#
-# `tau_vals` must be the current-time spline (`build_taun_current_spline`, = tau_n_main3),
-# not the drag spline the OU kernel takes. BGK relaxes every non-equilibrium moment at 1/τ,
-# whereas the OU's ℓ=1 mode decays at η_D·K₂/K₃ = 1/τ_n. So "RTA and Langevin differ only in
-# the collision operator" — the intent here — holds in the diffusion-current sector iff the RTA
-# is driven by τ_n. Before 2026-08-02 both kernels shared one spline that happened to hold τ_n:
-# the RTA was right and the OU was wrong. Fixing the OU inverted that, so the two splines are
-# now built and passed separately. Feeding the drag here relaxes the RTA K₃/K₂ too fast.
-# (BGK cannot match every moment of the FP operator at once; ℓ=1 is the deliberate choice.)
-#
-# Operates on rest-frame momenta — call it between kernel_boost_to_rest_frame_cpu! and
-# kernel_boost_to_lab_frame_cpu!.
 """
     kernel_rta_collision_cpu!
 
-Boltzmann RTA / BGK step in the rest frame: with probability `Δt/τ_n(T)` re-draw the momentum from the local isotropic Jüttner (`|p*| ∝ p^{d−1} e^{−(E−m)/T}` by rejection, random direction), else leave it. `tau_vals` must be the current-time spline from `build_taun_current_spline` (BGK relaxes every moment at 1/τ; the OU's ℓ=1 mode decays at `η_D K₂/K₃`, so matching the current sector needs τ_n = τ_drag·K₃/K₂). `dimensions` must equal the momentum rows (checked).
+Relaxation-time (BGK) collision in the rest frame. With probability `1 − e^{−Δt/τ_n(T)}` the momentum
+is re-drawn from the local isotropic Jüttner distribution, `|p*| ∝ p^{d−1} e^{−(E−m)/T}` with a random
+direction. Otherwise it is kept.
+
+`tau_vals` must be the current-time spline from `build_taun_current_spline`, not the drag spline of
+the OU kernel. BGK relaxes every moment at 1/τ, while the ℓ = 1 mode of the OU process decays at
+`η_D·K₂/K₃ = 1/τ_n`. With `τ_n = τ_drag·K₃/K₂` the two collision models agree in the diffusion
+current. BGK cannot match all moments at once.
+
+Call it between `kernel_boost_to_rest_frame_cpu!` and `kernel_boost_to_lab_frame_cpu!`. `dimensions`
+must equal the number of momentum rows.
 """
 function kernel_rta_collision_cpu!(
     Tfield, xgrid, tgrid,
     momenta, positions,
     Δt, m, N, step, t0, DsT;
-    # --- 2-D background (optional). Absent => the shipped radial tables, untouched. ---
+    # 2-D background (optional); otherwise the radial tables
     ygrid = nothing, VxField = nothing, VyField = nothing,
     tau_Tmin::Float64,
     tau_invdT::Float64,
     tau_vals::AbstractVector{<:Real},
     dimensions::Int = 2,
     radial_mode::Bool = false,
-    proper_time_kicks::Bool = false,        # 2026-08-29: collide per proper time (see the GPU twin)
+    proper_time_kicks::Bool = false,        # collide over the proper time
     Vfield = nothing,
  )
     M = m
-    # the loop below is @inbounds on momenta[d, i] for d ≤ dimensions — make that true by contract
+    # the loop below is @inbounds over d ≤ dimensions
     dimensions == size(momenta, 1) || throw(DimensionMismatch(
         "kernel_rta_collision_cpu!: dimensions=$dimensions but momenta has $(size(momenta, 1)) rows"))
     N <= size(momenta, 2) || throw(DimensionMismatch("kernel_rta_collision_cpu!: N=$N > $(size(momenta, 2)) particles"))
     @inbounds for i in 1:N
-        r2_i = 0.0                               # loop, not sum(positions[:, i].^2) — see the
-        for d in 1:size(positions, 1)            # note in kernel_compute_all_forces_cpu!
+        r2_i = 0.0
+        for d in 1:size(positions, 1)
             r2_i += positions[d, i]^2
         end
         r = sqrt(r2_i)
         T = max(float(_bg_scalar(xgrid, ygrid, tgrid, Tfield, positions[1, i],
                                  size(positions,1) >= 2 ? positions[2, i] : 0.0, r, step * Δt + t0)), 0.0)
         τn = (DsT > 0.0 && T > 0.0) ? eval_tau_n_spline(T, tau_Tmin, tau_invdT, tau_vals) : 0.0
-        # proper-time dilation Δt* = Δt·E*/E_lab = Δt/(γ(1+v·k_r/E*)), the same factor
-        # kernel_compute_all_forces_cpu! applies to the OU step. Default off ⇒ literal 1.0.
+        # proper-time dilation, as in kernel_compute_all_forces_cpu!
         dil = 1.0
         if proper_time_kicks && VxField !== nothing
-            # Fixed 2026-09-24 — the flow vector on a 2-D background; see the same branch in
-            # kernel_compute_all_forces_cpu! (test_flow_direction2d.jl F3).
+            # 2-D background: the flow vector
             p2_all = 0.0
             for d in 1:dimensions
                 p2_all += momenta[d, i]^2
@@ -919,23 +803,15 @@ function kernel_rta_collision_cpu!(
             den = γv * (1.0 + v * kr / Estar)
             dil = 1.0 / (den > 1e-6 ? den : 1e-6)
         end
-        # τn ≤ 0 ⇒ infinitely fast relaxation ⇒ always re-draw (DsT→0 local-equilibrium limit)
-        # Fixed 2026-09-02 — the collision probability over a step is exponential, not linear.
-        # This was `clamp(Δt·dil/τn, 0, 1)`, so the survival probability was 1 − Δt/τ_n and the
-        # realised BGK rate was −ln(1 − Δt/τ_n)/Δt ≈ (1/τ_n)(1 + Δt/2τ_n), i.e. always too fast.
-        # Measured before the fix against the ℓ=1 decay of a drifting ensemble at T = 0.30
-        # (τ_n = 0.5976 fm), ratio to the nominal 1/τ_n: 1.0013 / 1.0069 / 1.0517 / 1.0936 / 1.2198
-        # at Δt = 0.002 / 0.01 / 0.05 / 0.1 / 0.2 — each within 1 % of that closed form, so the
-        # mechanism was confirmed rather than inferred. `−expm1(−x)` is the exact per-step
-        # probability at any Δt and removes the ceiling on the step size. Production Δt ≈ 1e-3 ⇒
-        # the change is below 0.1 %, but it is not zero: the two RTA cells move.
+        # The collision probability over a step is exponential, 1 − e^{−Δt*/τ_n}. A linear Δt*/τ_n would
+        # make the rate too fast at finite Δt. τ_n ≤ 0 means instantaneous relaxation: always re-draw.
         Pcol = (τn > 0.0 && isfinite(τn)) ? clamp(-expm1(-Δt * dil / τn), 0.0, 1.0) : 1.0
         rand() < Pcol || continue
         pstar = _draw_juttner_pstar_lib(M, T, dimensions)
         if radial_mode
             momenta[1, i] = (rand() < 0.5 ? -pstar : pstar)     # signed radial magnitude
         else
-            # random isotropic direction in `dimensions` components
+            # random isotropic direction
             nrm2 = 0.0
             for d in 1:dimensions
                 g = randn(); momenta[d, i] = g; nrm2 += g * g
@@ -952,28 +828,27 @@ end
 """
     kernel_update_positions_cpu!
 
-Stream the positions: `x += Δt·p/E` with `E = √(m² + Σp²)` over all `momentum_dimensions` rows (`relativistic`) or `p/m`. Optional overdamped diffusion `√(2D_sΔt)·ξ` with `D_s = DsT/T(r, t)` (`position_diffusion`; double-counts against the underdamped dynamics) and reflection at `r = xgrid[end]` (`reflecting_boundary`). `radial_mode` reflects at `r = 0` and adds the `D/r` drift.
+Stream the positions: `x += Δt·p/E` with `E = √(m² + Σp²)` over all `momentum_dimensions` rows
+(`relativistic`), or `x += Δt·p/m`. Options: overdamped diffusion `√(2D_sΔt)·ξ` with
+`D_s = DsT/T(r, t)` (`position_diffusion`, which adds to the diffusion the momentum dynamics already
+produces) and reflection at `r = xgrid[end]` (`reflecting_boundary`). `radial_mode` reflects at
+`r = 0` and adds the `D/r` drift.
 """
 function kernel_update_positions_cpu!(
     positions, momenta, m, Δt, N,step,t0,
     xgrid,tgrid, Tfield,DsT;
-    # --- 2-D background (optional). Absent => the shipped radial tables, untouched. ---
+    # 2-D background (optional); otherwise the radial tables
     ygrid = nothing, VxField = nothing, VyField = nothing,
     dimensions::Int = 2,
-    # number of momentum rows (3 on a 2-D plane carrying p_z); only E = √(m²+Σp²) sees it — the
-    # streaming, the diffusion and the reflection act on the `dimensions` spatial components.
+    # number of momentum rows (3 on a 2-D plane carrying p_z); only E = √(m² + Σp²) uses it
     momentum_dimensions::Int = dimensions,
     radial_mode::Bool = false,
     position_diffusion::Bool = false,
     reflecting_boundary::Bool = false,
-    # Streaming is part of the kinematics, not a detail. dx/dt = p/E is the relativistic
-    # velocity; the non-relativistic dynamics streams at p/m. Switching only the drag and leaving
-    # this relativistic gives a hybrid that is neither, and the difference is O(p²/m²) — the same
-    # order as the drag correction it is supposed to be switched off with.
+    # true: dx/dt = p/E. false: dx/dt = p/m, to go with the Galilean drag and boosts.
     relativistic::Bool = true,
     )
-    # Grid-based axis cutoff for the geometric drift term D/r.
-    # Using machine eps() here can create enormous dr near r=0.
+    # cutoff near the axis for the geometric drift D/r, from the grid spacing
     r_axis_eps = if length(xgrid) >= 2
         max(1e-12, 0.5 * abs(float(xgrid[2] - xgrid[1])))
     else
@@ -982,12 +857,12 @@ function kernel_update_positions_cpu!(
 
     r_max = length(xgrid) >= 1 ? float(last(xgrid)) : 0.0
     @inbounds for i in 1:N
-        # Compute energy
+        # energy
         E2 = m^2
         for d in 1:momentum_dimensions
             E2 += momenta[d, i]^2
         end
-        E = relativistic ? sqrt(E2) : m       # streaming velocity: p/E (rel) or p/m (non-rel)
+        E = relativistic ? sqrt(E2) : m       # streaming velocity p/E, or p/m
 
         if radial_mode
             r = positions[1, i]
@@ -996,17 +871,14 @@ function kernel_update_positions_cpu!(
             r_abs  = abs(r)
             r_safe = (r_abs < r_axis_eps) ? r_axis_eps : r_abs
 
-            # deterministic motion
             dr = (pr / E) * Δt
 
-            # Optional coordinate-space diffusion (overdamped Brownian motion).
-            # Default is off because the underdamped Langevin already produces spatial
-            # diffusion through momentum kicks + advection; enabling this typically
-            # double-counts diffusion compared to hydro.
+            # Optional overdamped diffusion in coordinate space. Off by default, since the momentum
+            # dynamics already diffuses the positions.
             if position_diffusion
                 T = _bg_scalar(xgrid, ygrid, tgrid, Tfield, positions[1, i],
                               size(positions,1) >= 2 ? positions[2, i] : 0.0, r_safe, step * Δt + t0)
-                # D_s = DsT/T is in GeV^-1; convert to fm for x-update with Δt in fm.
+                # D_s = DsT/T in GeV⁻¹, converted to fm
                 D = (DsT / max(float(T), eps())) / fmGeV
                 if D > 0
                     ξ = randn()
@@ -1014,7 +886,7 @@ function kernel_update_positions_cpu!(
                 end
             end
 
-            # reflection boundary
+            # reflection at r = 0
             r_new = r + dr
             if r_new < 0
                 r_new = -r_new
@@ -1033,12 +905,12 @@ function kernel_update_positions_cpu!(
             positions[1, i] = r_new
 
         else
-            # --- full Cartesian update ---
+            # Cartesian update
             for d in 1:dimensions
                 positions[d, i] += Δt * momenta[d, i] / E
             end
 
-            # Optional coordinate-space diffusion (see note above).
+            # optional diffusion in coordinate space (see above)
             if position_diffusion
                 r2 = 0.0
                 for d in 1:dimensions
@@ -1047,7 +919,7 @@ function kernel_update_positions_cpu!(
                 r_now = sqrt(r2)
                 T = _bg_scalar(xgrid, ygrid, tgrid, Tfield, positions[1, i],
                               size(positions,1) >= 2 ? positions[2, i] : 0.0, r_now, step * Δt + t0)
-                # D_s = DsT/T is in GeV^-1; convert to fm for x-update with Δt in fm.
+                # D_s = DsT/T in GeV⁻¹, converted to fm
                 D = (DsT / max(float(T), eps())) / fmGeV
                 if D > 0
                     σ = sqrt(2 * D * Δt)
@@ -1064,10 +936,10 @@ function kernel_update_positions_cpu!(
                 end
                 r_now = sqrt(r2)
                 if r_now > r_max
-                    # Unit radial vector (before reflection)
+                    # radial unit vector before the reflection
                     invr = 1.0 / max(r_now, r_axis_eps)
 
-                    # Reflect momentum: flip radial component, keep tangential.
+                    # flip the radial momentum component, keep the tangential one
                     ppar = 0.0
                     for d in 1:dimensions
                         ppar += momenta[d, i] * (positions[d, i] * invr)
@@ -1076,7 +948,7 @@ function kernel_update_positions_cpu!(
                         momenta[d, i] -= 2 * ppar * (positions[d, i] * invr)
                     end
 
-                    # Reflect position across the circle r=r_max.
+                    # reflect the position at r = r_max
                     scale = (2 * r_max - r_now) * invr
                     for d in 1:dimensions
                         positions[d, i] *= scale
@@ -1090,7 +962,7 @@ end
 """
     kernel_save_snapshot_cpu!
 
-Copy a per-particle scalar snapshot (used by the homogeneous-box path for |p|).
+Copy a per-particle scalar (|p| on the homogeneous-box path) into the history.
 """
 function kernel_save_snapshot_cpu!(
     history_col, snapshot::Vector{Float64}, N::Int
@@ -1137,7 +1009,8 @@ end
 """
     kernel_set_to_fluid_velocity_cpu!
 
-Glue the particle to the flow: set the rest-frame momentum to the fluid's `m·γ·v·r̂` (`relativistic`) or `m·v·r̂`. Used when `momentum_langevin = false` or `DsT = 0` (instantaneous equilibration limit).
+Comoving limit: set the momentum to that of the fluid, `m·γ·v` along the flow (`relativistic`) or
+`m·v`. Used when `momentum_langevin = false` or `DsT = 0`.
 """
 function kernel_set_to_fluid_velocity_cpu!(
     momenta::Array{Float64,2},
@@ -1148,18 +1021,17 @@ function kernel_set_to_fluid_velocity_cpu!(
     step::Int,
     Δt::Float64,
     t0::Float64;
-    # --- 2-D background (optional). Absent => the shipped radial tables, untouched. ---
+    # 2-D background (optional); otherwise the radial tables
     ygrid = nothing, VxField = nothing, VyField = nothing,
     radial_mode::Bool = false,
-    relativistic::Bool = true,         # false ⇒ imprint m·v, not m·γ·v
+    relativistic::Bool = true,         # false: m·v instead of m·γ·v
     )
     @inbounds for i in 1:N
-        # --- Compute position & radius ---
         if radial_mode
-            # In radial mode, positions has shape [1, N]
+            # positions is (1, N)
             r = positions[1, i]
         else
-            # In Cartesian mode, positions has shape [2, N]
+            # positions is (2, N)
             x = positions[1, i]
             y = positions[2, i]
             r = sqrt(x^2 + y^2)
@@ -1169,23 +1041,14 @@ function kernel_set_to_fluid_velocity_cpu!(
             continue
         end
 
-        # Fixed 2026-09-02 — zero every momentum row beyond the spatial ones. This kernel used
-        # to write rows 1–2 only, so with `momentum_dimensions = 3` the p_z* row kept whatever the
-        # initial condition put there while still entering E = √(m² + p_⊥² + p_z*²) in the position
-        # update — and the particle that is supposed to BE the fluid element streamed slower than
-        # it. Measured before the fix at v = 0.5, T = 0.30, τ ∈ [0.4, 2.4]: ⟨v_x⟩ = 0.4645 against
-        # the fluid's 0.5000, a −7.10 % deficit (CPU and GPU agreed to six digits), with
-        # ⟨p_z*²⟩ = 0.596 GeV² surviving to the end of the run. The fluid is longitudinally
-        # comoving in Milne by construction, so the glued state is p_z* = 0 exactly.
-        # The old gate could not see it: `test_momentum_dims3.jl` "(R)" uses a zero-flow box, where
-        # the deficit vanishes identically. Now gated at v = 0.5 in `test_limits_and_contracts.jl` L1.
+        # The fluid is longitudinally comoving in Milne coordinates, so p_z* = 0. The row has to be
+        # cleared because it enters E = √(m² + p_⊥² + p_z*²) in the position update.
         for d in 3:size(momenta, 1)
             momenta[d, i] = 0.0
         end
 
-        # --- Interpolate fluid velocity from (r, τ) field ---
         τ_now = step * Δt + t0
-        # 2-D background: imprint the flow vector, not a magnitude along r-hat
+        # on a 2-D background the momentum points along the flow vector
         local v::Float64, dirx::Float64, diry::Float64
         if VxField !== nothing
             vx = interpolate_3d_cpu(xgrid, ygrid, tgrid, VxField, positions[1, i],
@@ -1214,20 +1077,14 @@ function kernel_set_to_fluid_velocity_cpu!(
         vmax = sqrt(1.0 - 1e-12)
         v = clamp(v, -vmax, vmax)
 
-        # --- Lorentz factor ---
         γ = 1.0 / sqrt(1.0 - v^2 + 1e-10)
 
         if radial_mode
-            # =====================================
-            # 🟣 Radial mode (1D)
-            # =====================================
+            # radial mode
             momenta[1, i] = m * γ * v
 
         else
-            # =====================================
-            # Cartesian mode (2D, rotation invariant)
-            # =====================================
-            # Set momentum along local radial direction
+            # Cartesian mode: along the flow
             momenta[1, i] = m * γ * v * dirx
             momenta[2, i] = m * γ * v * diry
         end

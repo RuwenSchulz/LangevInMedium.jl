@@ -1,19 +1,13 @@
-# ==============================================================================================
-# example_common.jl — shared background builders for the examples. `include`d by each of them.
+# example_common.jl: shared helpers, included by each example. They are not part of the package.
 #
-# Nothing here is part of the package: it is the boilerplate a driver would otherwise carry, kept
-# in one place so the examples themselves are only about the engine. Two backgrounds:
+#   uniform_bath(T)      a box at fixed T with no flow
+#   bjorken_fireball()   a cooling, radially expanding medium, in place of a hydro output
 #
-#   uniform_bath(T)     a box at fixed T with no flow — the setting every closed form lives in
-#   bjorken_fireball()  a cooling, radially expanding fireball with a freeze-out floor — the shape
-#                       of a real hydro output, without needing one
-#
-# Both return `(xgrid, tgrid, T_field, v_field)` in the layout the engine wants:
-# `T_field[i, j] = T(xgrid[i], tgrid[j])` in GeV, `v_field` the radial flow velocity in units of c.
-# ==============================================================================================
+# Both return `(xgrid, tgrid, T_field, v_field)` in the layout the engine expects, with
+# `T_field[i, j] = T(xgrid[i], tgrid[j])` in GeV and `v_field` the radial flow velocity in units of c.
 using LangevInMedium, Random, Statistics, Printf, QuadGK, Bessels
 
-const HBARC = LangevInMedium.GevInvTofm      # the package's own ħc, never a private copy
+const HBARC = LangevInMedium.GevInvTofm      # ħc [GeV fm], as in the package
 
 "Uniform bath at `T` GeV with zero flow, wide enough in r and τ that nothing leaves the table."
 function uniform_bath(T; τ0 = 0.0, τf = 10.0, rmax = 300.0)
@@ -25,21 +19,18 @@ end
 """
     bjorken_fireball(; T0, τ0, τf, σ, vmax, Tfo, rmax)
 
-A Bjorken-like cooling fireball: `T(r, τ) = max(T_floor, T0·(τ0/τ)^{1/3}·exp(−r²/2σ²))` with a radial
-flow that saturates, `v(r, τ) = vmax·tanh(r/σ)·min(1, τ/τ_rise)`. Not a hydro solution — it is the
-right shape (ideal Bjorken cooling, a Gaussian transverse profile, flow building up over ≈ 2 fm)
-for an example that must run in seconds. Swap in a real `T`/`v` table and nothing else changes.
+A cooling medium with `T(r, τ) = max(T_floor, T0·(τ0/τ)^{1/3}·exp(−r²/2σ²))` and a saturating radial
+flow `v(r, τ) = vmax·tanh(r/σ)·min(1, τ/τ_rise)`. It is not a hydro solution. It combines ideal
+Bjorken cooling, a Gaussian transverse profile and a flow that builds up over ≈ 2 fm, and it can be
+replaced by any tabulated `T` and `v`.
 
-`T_floor` is the temperature the table falls to outside the fireball, and it must sit strictly
-below the freeze-out temperature a driver is going to look for. Flooring at `Tfo` itself puts the
-entire outside region exactly ON the freeze-out isotherm, so `T <= Tfo` is true everywhere there
-and every quark produced outside the hot core "freezes out" at τ₀ — which is arguably right, but it
-also makes a `<` test and a `<=` test disagree, and it made two of these examples report ⟨τ_fo⟩ of
-2.5 fm and 8.2 fm for the same physics. Keep the floor cold.
+`T_floor` is the temperature outside the hot region. It must lie below the freeze-out temperature. A
+floor at `Tfo` puts the whole outside region on the freeze-out isotherm, and the result then depends
+on whether the freeze-out test is `<` or `<=`.
 
-`rmax` is deliberately well past the fireball: the engine clamps the background at the table edge,
-so a particle that leaves the table keeps being dragged at the rim `T` and `v` forever. It warns
-when that happens (0.2.3) — if you see that warning, widen `rmax` rather than ignoring it.
+`rmax` lies well outside the hot region. The engine clamps the background at the table edge, so a
+particle beyond it feels the `T` and `v` of the rim. The engine warns when that happens, and the
+remedy is a larger `rmax`.
 """
 function bjorken_fireball(; T0 = 0.50, τ0 = 0.4, τf = 15.0, σ = 4.0, vmax = 0.65,
                             T_floor = 0.05, rmax = 26.0, τ_rise = 2.0, nr = 209)
@@ -54,15 +45,14 @@ end
     fonll_density(r_grid, p_grid; σ = 3.0, n = 3.1, p_ref = 2.1)
 
 A separable initial phase-space density `f[p_index, r_index]` of the shape the engine's sampler
-expects: a steeply falling charm `p_T` spectrum `(1 + (p/p_ref)²)^{−n}` times a Gaussian transverse
-profile. **Use a uniform p grid** — the sampler integrates on the nodes you hand it (trapezoid
-since 0.2.3), and a uniform grid is what every driver in the tree builds.
+expects, a steeply falling charm `p_T` spectrum `(1 + (p/p_ref)²)^{−n}` times a Gaussian transverse
+profile. The sampler integrates with trapezoids on the grid nodes.
 """
 function fonll_density(r_grid, p_grid; σ = 3.0, n = 3.1, p_ref = 2.1)
     [(1 + (p / p_ref)^2)^(-n) * exp(-r^2 / (2σ^2)) for p in p_grid, r in r_grid]
 end
 
-"Isotropic d-dimensional Jüttner sample (rejection), shape (d, N) — an INDEPENDENT reference."
+"Isotropic d-dimensional Jüttner sample by rejection, shape (d, N), used as an independent reference."
 function juttner_sample(rng, M, T, d, N)
     pmax = 14 * sqrt(M * T + T^2)
     w(p) = p^(d - 1) * exp(-(sqrt(p^2 + M^2) - M) / T)
@@ -78,7 +68,7 @@ function juttner_sample(rng, M, T, d, N)
     P
 end
 
-"⟨g(p)⟩ in the d-dimensional Jüttner at (M, T) by quadrature — the exact target."
+"⟨g(p)⟩ in the d-dimensional Jüttner at (M, T) by quadrature."
 function juttner_mean(g, M, T, d)
     w(p) = p^(d - 1) * exp(-(sqrt(p^2 + M^2) - M) / T)
     num, _ = quadgk(p -> g(p) * w(p), 0, Inf; rtol = 1e-10)

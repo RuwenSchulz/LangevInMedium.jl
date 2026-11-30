@@ -1,4 +1,4 @@
-# bitid baseline, unix time 1790234112, LangevInMedium HEAD pre-fix (c1ca501)
+# bitid baseline, unix time 1790234112, LangevInMedium c1ca501
 cpu prod_ou_lab b6447cfedd6c7e56276cdc2baf372930d2dc8f952914ec408327753a132390a6
 cpu prod_ou_lrf 90aca0deba2859c00a810474b35a978afa230aba75ce4250adf3c8d0bddf0952
 cpu prod_linear 93a8dd105e95f9bda5b1aad369f28b681250c76651cf12a6b4b6229759616be0

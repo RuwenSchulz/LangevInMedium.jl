@@ -2,23 +2,20 @@
     LangevInMedium
 
 Relativistic Langevin dynamics of heavy quarks in an evolving medium. An ensemble of particles
-is propagated on a tabulated background `T(r, τ)`, `v_r(r, τ)` (typically a hydro output): each
+is propagated on a tabulated background `T(r, τ)`, `v_r(r, τ)`, typically a hydro output. Each
 step boosts the momenta into the local fluid rest frame, applies the exact Ornstein–Uhlenbeck
-propagator for the drag `η_D = T²/(M·D_sT)` with the matching Einstein noise `κ = 2MTη_D`, boosts
+propagator for the drag `η_D = T²/(M·D_sT)` with the Einstein noise `κ = 2MTη_D`, boosts
 back and streams the positions with `dx/dt = p/E`. With `relativistic = true` the propagator uses
-the energy-dependent `η_eff = η_D·M/E*`, which is what makes the stationary state the Jüttner.
-CPU and CUDA backends run the same algorithm; the GPU path is attached at runtime by `using CUDA`
-(Requires.jl).
+the energy-dependent `η_eff = η_D·M/E*`, for which the Jüttner distribution is stationary.
+The CPU and CUDA backends run the same algorithm. The GPU path is attached by `using CUDA`.
 
-One public entry point, dispatched on the backend singleton:
+The entry point dispatches on the backend:
 
     simulate_ensemble_bulk(CPUBackend() | GPUBackend(), r_grid, p_grid, density, T_field, v_field, (xgrid, tgrid); kwargs...)
     simulate_ensemble_bulk(CPUBackend(), T; kwargs...)          # homogeneous box, momenta only
 
-returning `(time_points, momenta_snapshots, position_snapshots)`. The step is `Δt`, or variable with
-`adaptive_dt = true` (built by `adaptive_time_grid` from the background) or an explicit `time_grid`. See `README.md` for the keyword
-table, the drag-vs-current distinction (`tau_drag` vs `tau_n_main3`), the `relativistic`,
-`momentum_dimensions` and `DsT_*` switches, and the regression/benchmark suites.
+It returns `(time_points, momenta_snapshots, position_snapshots)`. See `?simulate_ensemble_bulk` for the
+keywords and `README.md` for the conventions and the tests.
 """
 module LangevInMedium
 

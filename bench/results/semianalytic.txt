@@ -1,14 +1,6 @@
-# bench_semianalytic.jl — run 2026-09-03, LangevInMedium 0.2.3 (Julia 1.12.6, RTX 5070).
-# The engine against CLOSED FORMS. Every target here is analytic, so machine load cannot move a
-# number in this file (it was taken under load average ~40 from concurrent sessions, deliberately).
+# Output of bench_semianalytic.jl, 2026-09-03, LangevInMedium 0.2.3 (Julia 1.12.6).
 # Figures: bench/results/figures/semianalytic_*.png
-#   julia --project=Julia Julia/LangevInMedium.jl/bench/bench_semianalytic.jl
-
-
-
-
-
-
+#   julia --project=. bench/bench_semianalytic.jl
 
 ==============================================================================================
 LangevInMedium — semi-analytic benchmarks   (m = 1.5 GeV, T = 0.3 GeV, D_sT = 0.11634)

@@ -1,38 +1,23 @@
-# ==============================================================================================
-# test_kernel_units.jl — the functions the suite never touched, each against an independent
-# construction rather than against a restatement of its own formula (2026-08-31 audit).
+# test_kernel_units.jl: the primitives, each against an independent construction.
 #
-# What was MISSING. Before this file, `runtests.jl` covered the transport times, `effective_DsT`,
-# the FDR closure and the entry-point contract; `test_momentum_dims3.jl` and the bench gates covered
-# the ensemble-level physics. Nothing exercised the interpolant, the spline evaluator, either boost
-# kernel, the two Jüttner samplers, the FONLL sampler's fidelity, `LV_TAUN_SCALE`, or the
-# homogeneous-box entry point. Two of those had defects (see U2 and the CHANGELOG).
+#   - the interpolant, on data whose exact value is known
+#   - the boosts, on Lorentz invariants and the 4-vector boost matrix
+#   - the samplers, by χ² and Kolmogorov–Smirnov against the distribution they draw
+#   - the spline evaluator, against the closed-form transport time
 #
-# The rule followed here. A test that re-derives the kernel's own algebra passes whatever the
-# kernel does. So each block below is anchored on something the kernel cannot fake:
-#   · the interpolant on data whose exact value is known analytically;
-#   · the boosts on Lorentz invariants and on the 4-vector boost matrix, never on the kernel's
-#     own parallel/perpendicular decomposition;
-#   · the samplers on χ² / KS against the distribution they are supposed to be drawing;
-#   · the spline evaluator against the closed-form transport time it is a spline OF.
-#
-#   julia --project=Julia Julia/LangevInMedium.jl/test/test_kernel_units.jl
-# ==============================================================================================
+#   julia --project=. test/test_kernel_units.jl
 using Test, Random, Statistics, LinearAlgebra, QuadGK, LangevInMedium
 
 const KC = LangevInMedium.KernelsCPU
 const TR = LangevInMedium.Transport
 const UT = LangevInMedium.Utils
 
-# Every relativistic kernel builds its Lorentz factor as `1/sqrt(1 - v^2 + 1e-10)`, not
-# `1/sqrt(1 - v^2)` — a guard against a table cell with 1 - v^2 <= 0. Reference values below are
-# therefore built from γ_reg, and the size and consequences of the regularisation are pinned
-# separately in U3b (bias) and U3c (the round trip it stops being an involution).
+# Every relativistic kernel uses γ = 1/√(1 − v² + 1e-10), a guard against a table cell with v ≥ 1, so the
+# reference values use γ_reg. U3b and U3c measure the effect of the regularisation.
 γ_reg(v) = 1.0/sqrt(1.0 - v*v + 1e-10)
 
 @testset "U1 interpolate_2d_cpu" begin
-    # Exact on a bilinear field: v(x,y) = a + b·x + c·y + d·x·y is reproduced with NO error by
-    # bilinear interpolation, so any deviation is an indexing or weighting bug, not discretisation.
+    # A bilinear field a + b·x + c·y + d·x·y is reproduced without error by bilinear interpolation.
     x = collect(0.0:0.5:3.0); y = collect(-1.0:0.25:1.0)
     a, b, c, d = 0.7, -1.3, 2.1, 0.9
     V = [a + b*xi + c*yi + d*xi*yi for xi in x, yi in y]
@@ -42,17 +27,16 @@ const UT = LangevInMedium.Utils
         xi = 3.0*rand(); yi = -1.0 + 2.0*rand()
         @test isapprox(KC.interpolate_2d_cpu(x, y, V, xi, yi), exact(xi, yi); rtol = 1e-12, atol = 1e-12)
     end
-    # nodes are hit exactly
+    # nodes
     for (i, xi) in enumerate(x), (j, yi) in enumerate(y)
         @test isapprox(KC.interpolate_2d_cpu(x, y, V, xi, yi), V[i, j]; rtol = 1e-12, atol = 1e-12)
     end
-    # Clamped outside the table, never extrapolated — this is the 0.2.0 GPU fix's CPU reference,
-    # and the property the whole "a particle past the rim reads the edge value" contract rests on.
+    # outside the table the query is clamped
     for (xi, yi) in ((-5.0, 0.0), (99.0, 0.0), (1.0, -9.0), (1.0, 9.0), (-5.0, 9.0))
         @test isapprox(KC.interpolate_2d_cpu(x, y, V, xi, yi),
                        exact(clamp(xi, first(x), last(x)), clamp(yi, first(y), last(y))); rtol = 1e-12)
     end
-    # non-uniform axis (the interpolant must not assume constant spacing)
+    # non-uniform axis
     xnu = [0.0, 0.1, 0.7, 0.75, 3.0]
     Vnu = [a + b*xi + c*yi + d*xi*yi for xi in xnu, yi in y]
     for _ in 1:200
@@ -64,42 +48,36 @@ const UT = LangevInMedium.Utils
     @test isfinite(KC.interpolate_2d_cpu(xd, y[1:2], Vd, 1.0, y[1]))
 end
 
-@testset "U2 eval_tau_n_spline — accuracy in range, and the EXTRAPOLATION defect" begin
+@testset "U2 eval_tau_n_spline: accuracy in range, extrapolation outside" begin
     M, DsT, Tmin, Tmax = 1.5, 0.11634, 0.12, 0.50
     T0, invdT, vals = build_tau_drag_spline(M, DsT; Tmin, Tmax, nT = 1024)
     # in range: a linear spline of a smooth convex function, error set by the grid
     worst = maximum(abs(eval_tau_n_spline(T, T0, invdT, vals) / tau_drag(T, M, DsT) - 1)
                     for T in range(Tmin, Tmax; length = 997))
     @test worst < 1e-5
-    # the endpoints are hit exactly
+    # the endpoints
     @test eval_tau_n_spline(Tmin, T0, invdT, vals) == vals[1]
     @test isapprox(eval_tau_n_spline(Tmax, T0, invdT, vals), vals[end]; rtol = 1e-12)
     @test eval_tau_n_spline(NaN, T0, invdT, vals) == 0.0
     @test eval_tau_n_spline(0.3, 0.0, 1.0, [2.5]) == 2.5          # degenerate table
 
-    # ── the defect (2026-08-31), pinned as expected-fail ─────────────────────────────────────────
-    # Outside [Tmin, Tmax] the cell index is clamped but the interpolation weight is not, so this
-    # extrapolates a convex 1/T² function and the extension crosses zero. A negative time is not a
-    # NaN anyone would notice: every kernel guards `τ > 0 ? 1/τ : 0`, so the particle silently loses
-    # both drag and noise. The one-line fix is `t = clamp(u - (i-1), 0.0, 1.0)`; it is not applied
-    # because it moves the last bits of 6 of the 10 regression-corpus hashes (⟨p²⟩ and ⟨x²⟩ stay
-    # identical to 17 digits — it is a sub-ulp reordering, not a physics change). See the long
-    # docstring on `Transport.eval_tau_n_spline` and CHANGELOG 0.2.1 "found, not fixed".
-    #
-    # @test_broken, not @test_skip, on purpose: if someone applies the clamp these turn
-    # "Unexpectedly passed" and point the reader straight at this comment.
+    # Known defect. Outside [Tmin, Tmax] the cell index is clamped but the weight is not, so the spline
+    # extrapolates a convex 1/T² function and the extension crosses zero. The kernels read a time ≤ 0 as no
+    # drag and no noise. The fix is `t = clamp(u - (i-1), 0.0, 1.0)`. It changes the last bits of 6 of the 10
+    # regression-corpus hashes and leaves ⟨p²⟩ and ⟨x²⟩ unchanged, so it is not applied. See the docstring of
+    # `Transport.eval_tau_n_spline`. Once it is applied the @test_broken lines report an unexpected pass.
     @test_broken eval_tau_n_spline(0.90, T0, invdT, vals) > 0
     @test_broken eval_tau_n_spline(0.90, T0, invdT, vals) == vals[end]
     @test_broken eval_tau_n_spline(0.05, T0, invdT, vals) == vals[1]
-    # what it does today, measured — so the defect's size is recorded, not just its existence
-    @test eval_tau_n_spline(0.90, T0, invdT, vals) < 0                       # ← −0.083 fm
+    # the present values
+    @test eval_tau_n_spline(0.90, T0, invdT, vals) < 0                       # −0.083 fm
     @test isapprox(eval_tau_n_spline(0.05, T0, invdT, vals), 5.168; atol = 0.01)
     @test tau_drag(0.05, M, DsT) / eval_tau_n_spline(0.05, T0, invdT, vals) > 2.6   # 2.7× off
-    # the far-out query is what a kernel would turn into "no drag, no noise":
+    # a kernel reads the far-out query as no drag and no noise
     @test (τ = eval_tau_n_spline(0.90, T0, invdT, vals); (τ > 0.0 && isfinite(τ)) ? 1/τ : 0.0) == 0.0
 end
 
-# ── boost kernels ────────────────────────────────────────────────────────────────────────────────
+# --- boost kernels ---
 "Set up N particles on a ring of radius r with a uniform radial flow v; returns (mom, pos, args)."
 function boost_setup(; N = 500, v = 0.45, r = 4.0, M = 1.5, pdim = 2, seed = 3)
     rng = MersenneTwister(seed)
@@ -111,22 +89,17 @@ function boost_setup(; N = 500, v = 0.45, r = 4.0, M = 1.5, pdim = 2, seed = 3)
     (mom, pos, xg, tg, Vf, M, N, v)
 end
 
-@testset "U3 boosts — invariants, round trip, and the 4-vector boost matrix" begin
-    # The kernel's γ is regularised: `γ = 1/sqrt(1 - v² + 1e-10)`, not `1/sqrt(1 - v²)`. So the
-    # boost is not exactly a Lorentz transformation — γ comes out low by ≈ ½·1e-10/(1−v²), i.e.
-    # 6.3e-11 relative at v = 0.45 and 2.6e-10 at v = 0.9. That is far below anything the physics
-    # can see, but it is a real property of the kernel and it sets the tolerance below; a test
-    # written against the exact γ fails at 1e-11 (it did, which is how this got documented).
-    # The regularisation is quantified explicitly in U3b. Both backends carry the same expression.
+@testset "U3 boosts: invariants, round trip and the 4-vector boost matrix" begin
+    # γ is regularised, so it is low by ≈ ½·1e-10/(1−v²): 6.3e-11 at v = 0.45 and 2.6e-10 at v = 0.9. That sets
+    # the tolerances below. U3b measures it.
     for pdim in (2, 3), rel in (true, false)
         mom, pos, xg, tg, Vf, M, N, v = boost_setup(; pdim = pdim)
         p_lab = copy(mom)
         KC.kernel_boost_to_rest_frame_cpu!(mom, pos, xg, tg, Vf, M, N, 1, 0.1, 0.0; relativistic = rel)
         p_lrf = copy(mom)
         KC.kernel_boost_to_lab_frame_cpu!(mom, pos, xg, tg, Vf, M, N, 1, 0.1, 0.0; relativistic = rel)
-        # Lab -> LRF -> lab. Exact in the Galilean branch (p∥ ∓ m·v is its own inverse). Not exact
-        # in the relativistic one: Λ(v)Λ(−v) = 1 requires γ²(1−v²) = 1, and the regularised γ gives
-        # γ²(1−v²) = (1−v²)/(1−v²+1e-10) = 1 − 1e-10/(1−v²) instead. See U3c for the measurement.
+        # Lab → LRF → lab is the identity in the Galilean branch. In the relativistic one Λ(v)Λ(−v) = 1 needs
+        # γ²(1−v²) = 1, and the regularised γ gives 1 − 1e-10/(1−v²). See U3c.
         if rel
             @test maximum(abs, mom .- p_lab) < 1e-8
         else
@@ -140,23 +113,21 @@ end
                 r = hypot(pos[1, i], pos[2, i]); n = (pos[1, i]/r, pos[2, i]/r)
                 E = sqrt(M^2 + sum(abs2, view(p_lab, :, i)))
                 ppar = p_lab[1, i]*n[1] + p_lab[2, i]*n[2]
-                # Λ(v) acting on the 4-vector (E, p∥) — built here from the boost matrix, not from
-                # the kernel's parallel/perpendicular decomposition, so the structure of the
-                # transformation (sign, E-dependence, which components move) is independently checked.
+                # Λ(v) on the 4-vector (E, p∥), from the boost matrix and without the kernel's
+                # parallel/perpendicular decomposition
                 ppar2 = γ*(ppar - v*E)
                 E2    = γ*(E - v*ppar)
                 @test isapprox(p_lrf[1, i], p_lab[1, i] + (ppar2 - ppar)*n[1]; rtol = 1e-12, atol = 1e-13)
                 @test isapprox(p_lrf[2, i], p_lab[2, i] + (ppar2 - ppar)*n[2]; rtol = 1e-12, atol = 1e-13)
-                # The mass shell: E'² − |p'|² = M². Not a tautology — E2 is built by the boost
-                # matrix above and |p'| by the kernel, so this fails if either loses a γ or a v·E.
+                # mass shell E'² − |p'|² = M², with E' from the boost matrix and |p'| from the kernel
                 worst_shell = max(worst_shell, abs(E2^2 - sum(abs2, view(p_lrf, :, i)) - M^2))
             end
-            # the residual is set by the 1e-10 γ regularisation, not by the algebra
+            # the residual is set by the γ regularisation
             @test worst_shell < 1e-7
-            # p_z is invariant under the transverse boost — the whole premise of pdim = 3
+            # p_z is invariant under the transverse boost
             pdim == 3 && @test p_lrf[3, :] == p_lab[3, :]
         else
-            # Galilean: exactly p∥ − m·v along r̂. No γ, no E, no regularisation ⇒ exact to 1e-15.
+            # Galilean: p∥ − m·v along r̂, without γ
             for i in 1:N
                 r = hypot(pos[1, i], pos[2, i])
                 @test isapprox(p_lrf[1, i], p_lab[1, i] - M*v*pos[1, i]/r; rtol = 1e-14, atol = 1e-15)
@@ -167,29 +138,23 @@ end
     end
 end
 
-@testset "U3b the γ regularisation, quantified" begin
-    # `+1e-10` inside the square root is a guard against 1−v² ≤ 0 from a glitchy table cell. Pinned
-    # here so its size is on record and a change to it is visible:
-    #   · at production flow (|v| ≤ 0.8) it biases γ low by ≤ 1.4e-10 relative — invisible;
-    #   · it also overrides the |v| clamp. The kernels clamp |v| ≤ √(1−1e-12), which alone would
-    #     admit γ ≈ 1e6; with the epsilon, γ saturates at ≈ 1e5 instead. The two guards disagree by
-    #     an order of magnitude, and the epsilon is the one that binds.
+@testset "U3b the γ regularisation" begin
+    # The 1e-10 guards against 1 − v² ≤ 0 from a bad table cell.
+    #   - at |v| ≤ 0.8 it biases γ low by ≤ 1.4e-10 relative
+    #   - it overrides the clamp |v| ≤ √(1−1e-12): γ saturates at ≈ 1e5, where the clamp alone allows ≈ 1e6
     γ_exact(v) = 1.0/sqrt(1.0 - v*v)
     for v in (0.0, 0.2, 0.45, 0.8)
         @test abs(γ_reg(v)/γ_exact(v) - 1) < 1.5e-10
-        @test γ_reg(v) <= γ_exact(v)                      # always biased low, never high
+        @test γ_reg(v) <= γ_exact(v)                      # biased low
     end
     vmax = sqrt(1.0 - 1e-12)
-    @test 0.9e5 < γ_reg(vmax) < 1.1e5                     # the epsilon binds, not the clamp
-    @test γ_exact(vmax) > 9e5                             # what the clamp alone would have allowed
+    @test 0.9e5 < γ_reg(vmax) < 1.1e5                     # set by the epsilon
+    @test γ_exact(vmax) > 9e5                             # with the clamp alone
 end
 
-@testset "U3c the boost round trip is not an identity — and by exactly the predicted amount" begin
-    # A consequence of the +1e-10 in γ, not an independent defect: one lab→LRF→lab round trip
-    # multiplies the momentum by ≈ γ²(1−v²) = 1 − 1e-10/(1−v²), so the error must grow with the
-    # flow like 1/(1−v²). The driver does one round trip per step, so this is a slow systematic
-    # contraction; at a production 5 800 steps and v = 0.6 it accumulates to ≈ 9e-7 relative, which
-    # is why it has never mattered. Pinned so that it cannot grow unnoticed.
+@testset "U3c the boost round trip contracts the momentum by the predicted amount" begin
+    # One lab → LRF → lab round trip multiplies the momentum by ≈ γ²(1−v²) = 1 − 1e-10/(1−v²), so the error
+    # grows like 1/(1−v²). Over 5800 steps at v = 0.6 it accumulates to ≈ 9e-7 relative.
     drift = Float64[]
     for v in (0.30, 0.80)
         mom, pos, xg, tg, Vf, M, N, _ = boost_setup(; N = 400, v = v)
@@ -199,11 +164,10 @@ end
         KC.kernel_boost_to_lab_frame_cpu!(mom, pos, xg, tg, Vf, M, N, 1, 0.1, 0.0)
         push!(drift, maximum(abs, mom .- p0) / maximum(abs, p0))
     end
-    @test all(0 .< drift .< 1e-8)                       # non-zero: the round trip really is not exact
-    # the ratio must track (1−0.30²)/(1−0.80²) = 2.53 — the signature of the 1/(1−v²) law, which a
-    # generic rounding artefact would not have
+    @test all(0 .< drift .< 1e-8)                       # small but not zero
+    # the ratio follows (1−0.30²)/(1−0.80²) = 2.53
     @test 1.5 < drift[2]/drift[1] < 4.5
-    # Galilean: an exact involution, to the last bit
+    # Galilean: the round trip is the identity
     mom, pos, xg, tg, Vf, M, N, _ = boost_setup(; N = 400, v = 0.8)
     Vf = fill(0.8, size(Vf)); p0 = copy(mom)
     KC.kernel_boost_to_rest_frame_cpu!(mom, pos, xg, tg, Vf, M, N, 1, 0.1, 0.0; relativistic = false)
@@ -211,9 +175,8 @@ end
     @test maximum(abs, mom .- p0) < 1e-15
 end
 
-@testset "U4 boosts — a particle comoving with the fluid is at rest in the LRF" begin
-    # The physical statement, checked without reference to the kernel's algebra: give each particle
-    # exactly the fluid's own momentum m·γ·v·r̂ and demand the rest-frame momentum vanish.
+@testset "U4 boosts: a particle comoving with the fluid is at rest in the LRF" begin
+    # Give each particle the fluid's momentum m·γ·v·r̂. The rest-frame momentum must vanish.
     mom, pos, xg, tg, Vf, M, N, v = boost_setup(; N = 200)
     γ = γ_reg(v)
     for i in 1:N
@@ -223,7 +186,7 @@ end
     end
     KC.kernel_boost_to_rest_frame_cpu!(mom, pos, xg, tg, Vf, M, N, 1, 0.1, 0.0)
     @test maximum(abs, mom) < 1e-10
-    # and `kernel_set_to_fluid_velocity_cpu!` is what produces that momentum in the first place
+    # kernel_set_to_fluid_velocity_cpu! produces that momentum
     mom2 = randn(2, N)
     KC.kernel_set_to_fluid_velocity_cpu!(mom2, pos, xg, tg, Vf, M, N, 1, 0.1, 0.0)
     for i in 1:N
@@ -236,14 +199,14 @@ end
     @test isapprox(hypot(mom3[1, 1], mom3[2, 1]), M*v; rtol = 1e-12)   # m·v, no γ
 end
 
-@testset "U5 Bjorken redshift kernel — exact telescoping and the τ ≤ 0 guard" begin
+@testset "U5 Bjorken redshift kernel: telescoping and the τ ≤ 0 guard" begin
     N = 64; Δt = 1e-3; τ0 = 0.4; nsteps = 500
     mom = ones(3, N); mom[3, :] .= collect(range(-2.0, 2.0; length = N))
     pz0 = copy(mom[3, :])
     for step in 1:nsteps
         KC.kernel_bjorken_redshift_cpu!(mom, 3, step, Δt, τ0, N)
     end
-    # p_z(τ) = p_z(τ₀)·τ₀/τ exactly (the product telescopes), and rows 1,2 are untouched
+    # p_z(τ) = p_z(τ₀)·τ₀/τ, and rows 1 and 2 are untouched
     @test maximum(abs, mom[3, :] ./ pz0 .- τ0/(τ0 + nsteps*Δt)) < 1e-12
     @test all(mom[1, :] .== 1.0) && all(mom[2, :] .== 1.0)
     # τ_a ≤ 0 is a no-op, not a division by zero
@@ -251,7 +214,7 @@ end
     @test all(m2[3, :] .== 1.0)
 end
 
-# ── the Jüttner samplers ─────────────────────────────────────────────────────────────────────────
+# --- the Jüttner samplers ---
 "Analytic P(p) ∝ p^(d-1) e^{-(E-m)/T} normalised on [0, pmax]."
 function juttner_cdf(M, T, d, p)
     w(q) = q^(d - 1) * exp(-(sqrt(q^2 + M^2) - M)/T)
@@ -281,8 +244,7 @@ end
         expd = Nsamp/10
         χ2 = sum((o - expd)^2/expd for o in obs)
         @test χ2 < 27.9              # 9 dof, p = 0.001
-        # the envelope must actually dominate the target (a rejection sampler with wmax < max w
-        # silently truncates the peak)
+        # the envelope must dominate the target
         a = d - 1
         Epk = (a*T + sqrt(a^2*T^2 + 4M^2))/2
         ppk = sqrt(max(Epk^2 - M^2, 1e-12))
@@ -293,10 +255,8 @@ end
     @test KC._draw_juttner_pstar_lib(M, 0.0, 2) == 0.0     # T ≤ 0 ⇒ no momentum
 end
 
-@testset "U7 build_juttner_invcdf agrees with the rejection sampler it replaces on the GPU" begin
-    # This is the agreement production rests on and nothing measured it: the CPU RTA path rejection-
-    # samples |p*|, the GPU RTA path reads this table. If they differ, `collision_mode = :rta` means
-    # two different things on the two backends.
+@testset "U7 build_juttner_invcdf agrees with the rejection sampler" begin
+    # The CPU RTA path samples |p*| by rejection and the GPU path reads this table.
     M, Nsamp = 1.5, 40_000
     for d in (1, 2, 3), T in (0.16, 0.30, 0.45)
         inv, nU, nT, Tmin_t, invdT_t = TR.build_juttner_invcdf(M, d; Tmin = 0.12, Tmax = 0.50)
@@ -322,15 +282,15 @@ end
         F(v, s) = searchsortedlast(s, v)/length(s)
         ks = maximum(abs(F(v, st) - F(v, sr)) for v in allp)
         @test ks < 1.63*sqrt(2/Nsamp)          # two-sided, α = 0.01
-        # and the moments the physics actually uses
+        # and the moments
         @test isapprox(mean(tab), mean(rej); rtol = 0.02)
         @test isapprox(mean(abs2, tab), mean(abs2, rej); rtol = 0.04)
     end
 end
 
 @testset "U8 sample_pz_conditional_juttner / append_thermal_pz" begin
-    # exact conditional f(p_z) ∝ exp(−√(m_T²+p_z²)/T); both envelope branches (a > 1.05 Gaussian-in-y
-    # and a ≤ 1.05 Laplace) are exercised, including immediately either side of the branch cut.
+    # Conditional f(p_z) ∝ exp(−√(m_T²+p_z²)/T). Both envelope branches are covered (Gaussian in y for a > 1.05,
+    # Laplace below), including either side of the branch cut.
     for (mT, T) in ((1.5, 0.30), (2.5, 0.16), (1.05*0.4 + 1e-6, 0.4), (0.95*0.4, 0.4), (0.5, 0.9))
         Random.seed!(hash((mT, T)) % 10^6)
         s = [UT.sample_pz_conditional_juttner(mT, T) for _ in 1:40_000]
@@ -341,7 +301,7 @@ end
         m4, _ = quadgk(pz -> pz^4*w(pz), -Inf, Inf; rtol = 1e-10)
         @test isapprox(mean(s), 0.0; atol = 6*std(s)/sqrt(length(s)))   # symmetric
         @test isapprox(mean(abs2, s), m2/den; rtol = 0.04)
-        @test isapprox(mean(x -> x^4, s), m4/den; rtol = 0.10)          # 4th moment: the tail too
+        @test isapprox(mean(x -> x^4, s), m4/den; rtol = 0.10)          # 4th moment: the tail
     end
     @test UT.sample_pz_conditional_juttner(1.5, 0.0) == 0.0
     # append_thermal_pz: rows 1-2 copied verbatim, row 3 drawn at the local temperature
@@ -355,14 +315,10 @@ end
     @test_throws ErrorException UT.append_thermal_pz(zeros(3, 4), zeros(2, 4), 1.5, r -> 0.3)
 end
 
-@testset "U9b _to_cdf! is strictly increasing at ANY scale" begin
-    # Regression guard, 2026-09-15. The tie-breaking nudge was `c[k-1] + eps(Float64)` — an
-    # absolute 2.2e-16, not representable next to a cumulative of 10³ or more, so `max` returned
-    # `c[k-1]` and the CDF came out flat exactly where the guard was supposed to bite. Measured
-    # then: 149 tied knots at every scale ≥ 10³ on this density, 0 at scale 1. Nothing moved
-    # (the ties sit in the zero-density tail), but the docstring's "strictly increasing" was false.
-    # `nextfloat` is the representable step at any magnitude. The overall scale of a density must
-    # never reach the CDF at all, so assert that directly.
+@testset "U9b _to_cdf! is strictly increasing at any scale" begin
+    # The step that breaks ties must scale with the value. An absolute eps(Float64) is not representable next
+    # to a cumulative of 10³, so `_to_cdf!` uses `nextfloat`. The overall scale of a density must not reach
+    # the CDF.
     pg = collect(range(0.0, 10.0; length = 300))
     shape(pp) = pp < 5.0 ? (1 + (pp / 2.1)^2)^(-3.1) : 0.0     # a hard cutoff ⇒ a flat CDF tail
     base = nothing
@@ -370,15 +326,14 @@ end
         y = scale .* [pp * shape(pp) for pp in pg]
         c = UT._to_cdf!(UT._cumtrapz(y, pg))
         @test c !== nothing
-        @test all(>(0.0), diff(c))                              # strictly increasing, every scale
-        # and the CDF itself is scale-invariant to rounding: the normalisation must cancel
+        @test all(>(0.0), diff(c))                              # strictly increasing
+        # scale-invariant to rounding
         base === nothing ? (base = copy(c)) : @test maximum(abs.(c .- base)) < 1e-12
     end
 end
 
-@testset "U9 sample_particles_from_FONLL reproduces the density it was handed" begin
-    # Fidelity, not just "it returns the right shape": bin the sampled particles and compare against
-    # the tabulated density in both spatial modes.
+@testset "U9 sample_particles_from_FONLL reproduces the density" begin
+    # Bin the sampled particles and compare with the table in both spatial modes.
     M = 1.5; rg = collect(0.0:0.25:12.0); pg = collect(0.05:0.05:6.0)
     dens = [p*exp(-sqrt(p^2 + M^2)/0.5)*exp(-r^2/18) for p in pg, r in rg]   # (Np, Nr)
     N = 120_000
@@ -388,9 +343,8 @@ end
         @test size(x) == (2, N) && size(p) == (2, N)
         r = vec(sqrt.(sum(abs2, x; dims = 1)))
         @test maximum(r) <= last(rg) + 1e-9
-        # radial profile: P(r) ∝ r·n(r) in both modes (the Cartesian mode gets the r from the area
-        # element, the polar mode from the explicit Jacobian) — they must agree with each other
-        # and with the table.
+        # P(r) ∝ r·n(r) in both modes: the Cartesian mode gets the r from the area element, the polar mode from
+        # the Jacobian.
         n_r = vec(sum(dens .* pg; dims = 1))
         wref = n_r .* rg; wref ./= sum(wref)
         edges = rg
@@ -415,9 +369,8 @@ end
     @test_throws ErrorException LangevInMedium.sample_particles_from_FONLL(rg, pg, ones(3, 5), 10)
 end
 
-@testset "U10 LV_TAUN_SCALE rescales BOTH splines" begin
-    # The docstring's whole point: it is a Ref populated in __init__, not a const parsed at
-    # precompile time (which would bake the value into the .ji and silently ignore the env var).
+@testset "U10 LV_TAUN_SCALE rescales both splines" begin
+    # A Ref filled in __init__. A const would be fixed at precompile time and ignore the environment.
     @test LangevInMedium.LV_TAUN_SCALE isa Ref{Float64}
     M, DsT = 1.5, 0.11634
     _, _, d1 = build_tau_drag_spline(M, DsT; Tmin = 0.12, Tmax = 0.5, nT = 32)
@@ -428,7 +381,7 @@ end
         _, _, d2 = build_tau_drag_spline(M, DsT; Tmin = 0.12, Tmax = 0.5, nT = 32)
         _, _, n2 = build_taun_current_spline(M, DsT; Tmin = 0.12, Tmax = 0.5, nT = 32)
         @test all(isapprox.(d2, d1 ./ 6; rtol = 1e-12))
-        @test all(isapprox.(n2, n1 ./ 6; rtol = 1e-12))    # Both — it moves D_s, not just the rate
+        @test all(isapprox.(n2, n1 ./ 6; rtol = 1e-12))    # both, so it moves D_s too
     finally
         LangevInMedium.LV_TAUN_SCALE[] = old
     end
@@ -448,7 +401,7 @@ end
 @testset "U12 momentum update and snapshot kernels" begin
     N = 100; d = 3; Δt = 4e-3
     mom = randn(MersenneTwister(1), d, N); det = randn(MersenneTwister(2), d, N); sto = randn(MersenneTwister(3), d, N)
-    # association matters: the kernel computes p + (det + √Δt·sto), so the reference must too
+    # the kernel computes p + (det + √Δt·sto), and so must the reference
     want = mom .+ (det .+ sqrt(Δt) .* sto)
     KC.kernel_update_momenta_LRF_cpu!(mom, det, sto, Δt, d, N)
     @test mom == want
@@ -460,24 +413,22 @@ end
     col2 = zeros(N); KC.kernel_save_snapshot_cpu!(col2, snap, 3); @test col2[1:3] == snap[1:3] && all(iszero, col2[4:end])
 end
 
-@testset "U13 homogeneous-box entry point against the EXACT discrete OU solution" begin
-    # The toy path: no positions, a fixed κ = 2.5T³ that ignores DsT, η_D = κ/(2Tm), and the Euler
-    # update p ← (1 − ηΔt)p + √(κΔt)·ξ (not the exact-OU propagator the field-driven path uses).
-    # For that scheme ⟨p²⟩ obeys a closed recursion, so the whole relaxation curve can be predicted
-    # exactly — a much sharper test than checking the endpoint, and it pins η_D, κ and the update.
+@testset "U13 homogeneous-box entry point against the discrete OU solution" begin
+    # The box path has no positions, a fixed κ = 2.5T³ (DsT is ignored), η_D = κ/(2Tm) and the Euler update
+    # p ← (1 − ηΔt)p + √(κΔt)·ξ. For that scheme ⟨p²⟩ obeys a closed recursion, which predicts the whole curve.
     T, M, d = 0.35, 1.5, 3
     κ  = 2.5*T^3
     ηD = κ/(2*T*M)
     Δt, p0 = 0.05, 3.0
-    @test isapprox(1/ηD, 9.79; atol = 0.05)          # the relaxation time this toy actually has
+    @test isapprox(1/ηD, 9.79; atol = 0.05)          # the relaxation time of the box
     tf, save = 60.0, 5.0                             # ≈ 6 relaxation times
     Random.seed!(77)
     t, hist = simulate_ensemble_bulk(CPUBackend(), T; N_particles = 20_000, Δt = Δt,
         final_time = tf, save_interval = save, m = M, dimensions = d, p0 = p0,
         initial_condition = "delta")
     @test length(t) == length(hist)
-    @test all(isapprox(h, p0; rtol = 1e-12) for h in hist[1])     # "delta": every |p| = p0 exactly
-    # exact discrete recursion: ⟨p²⟩ₙ = a^{2n}p0² + d·κΔt·(1−a^{2n})/(1−a²),  a = 1 − ηΔt
+    @test all(isapprox(h, p0; rtol = 1e-12) for h in hist[1])     # "delta": every |p| = p0
+    # discrete recursion: ⟨p²⟩ₙ = a^{2n}p0² + d·κΔt·(1−a^{2n})/(1−a²),  a = 1 − ηΔt
     a = 1 - ηD*Δt
     nstep = round(Int, save/Δt)
     for (k, h) in enumerate(hist)
@@ -485,8 +436,7 @@ end
         want = a^(2n)*p0^2 + d*κ*Δt*(1 - a^(2n))/(1 - a^2)
         @test isapprox(mean(abs2, h), want; rtol = 0.03)
     end
-    # and the k→∞ limit of that recursion is the Maxwell equipartition d·mT, up to the Euler
-    # O(ηΔt) bias 1/(1 − ηΔt/2) — assert both so the toy's own discretisation is on record
+    # the n → ∞ limit is the Maxwell value d·mT up to the Euler factor 1/(1 − ηΔt/2)
     @test isapprox(d*κ*Δt/(1 - a^2), d*M*T/(1 - ηD*Δt/2); rtol = 1e-12)
     @test isapprox(mean(abs2, hist[end]), d*M*T; rtol = 0.03)
     @test all(isfinite, hist[end])
@@ -498,13 +448,12 @@ end
         final_time = 0.1, save_interval = 0.05, initial_condition = "nonsense")
 end
 
-@testset "U14 the retired samplers are gone" begin
-    # 2026-08-31: three zero-consumer samplers moved to Julia/Projects/trash/ (two of them buggy —
-    # see the header of that file). This pins the removal so they cannot silently reappear.
+@testset "U14 removed samplers stay removed" begin
+    # These names are not part of the package.
     for f in (:sample_particles_from_density, :sample_initial_particles_from_pdf!,
               :sample_initial_particles_at_origin!)
         @test !isdefined(LangevInMedium, f)
         @test !isdefined(LangevInMedium.Utils, f)
     end
-    @test isdefined(LangevInMedium.Utils, :sample_initial_particles_at_origin_no_position!)  # still live
+    @test isdefined(LangevInMedium.Utils, :sample_initial_particles_at_origin_no_position!)  # still in use
 end

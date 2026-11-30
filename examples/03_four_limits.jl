@@ -1,25 +1,18 @@
 #!/usr/bin/env julia
-# ==============================================================================================
-# 03 — the collision settings, side by side on one background
+# 03: the collision settings side by side on one background
 #
-# The engine can be asked for five qualitatively different things. Run them together and the
-# distinctions stop being abstract:
+#   :langevin, D_sT > 0     drag and noise, relaxes to the boosted Jüttner
+#   :rta,      D_sT > 0     BGK with the same τ_n
+#   D_sT = 0                comoving limit, every quark gets p = m·γ(r)·v(r) with no thermal width
+#   D_sT → 0⁺               thermal comoving limit, the full Jüttner width stays
+#   :none                   free streaming, the momenta are constant
 #
-#   :langevin, D_sT > 0     the physics — drag + noise, relaxing towards the boosted Jüttner
-#   :rta,      D_sT > 0     BGK: the same τ_n, a different collision operator
-#   D_sT = 0                the comoving limit — every quark handed p = m·γ(r)·v(r) exactly, with
-#                           no thermal spread at all. A cold, perfect blast wave.
-#   D_sT → 0⁺               thermal comoving — drag and noise stay in Einstein balance all the way
-#                           down, so the width is the full Jüttner one. 23 % above the line above.
-#   :none                   free streaming — no drag, no noise, momenta exactly constant.
+# The last three are different limits. At D_sT = 0 the noise is absent from the start and the quark
+# moves with the fluid. At D_sT → 0⁺ drag and noise keep the Einstein balance and the equilibrium is
+# the local Jüttner, so ⟨p_x⟩ is 23 % larger on the flow plateau used here. Free streaming has to be
+# requested with `collision_mode = :none`. The engine refuses m ≤ 0 and D_sT < 0.
 #
-# The three weak-coupling settings are three different limits. `D_sT = 0` is not free streaming
-# and it is not `D_sT → 0⁺` either: the order in which the noise is switched off decides which one
-# you get, and the gap is 23 % in ⟨p_x⟩ on the flow plateau below. Ask for free streaming by name,
-# with `collision_mode = :none`. `m ≤ 0` and `D_sT < 0` are refused since 0.2.3.
-#
-#   julia --project=Julia Julia/LangevInMedium.jl/examples/03_four_limits.jl
-# ==============================================================================================
+#   julia --project=. examples/03_four_limits.jl
 include(joinpath(@__DIR__, "example_common.jl"))
 
 const M   = 1.5
@@ -43,12 +36,10 @@ run(; kw...) = (Random.seed!(3); simulate_ensemble_bulk(CPUBackend(), rg, pg, de
     x_init = x0, p_init = p0, N_particles = N, Δt = 1e-3, initial_time = τ0, final_time = τf,
     save_interval = (τf - τ0) / 20, m = M, dimensions = 2, Tfo = 0.0, kw...))
 
-# "D_sT → 0⁺" is taken at 10⁻³, not 10⁻⁹, and the reason is worth knowing. τ_drag = m·D_sT/T²,
-# so at 10⁻⁹ the attenuation exponent η_eff·Δt is ≈ 10⁴: the exact-OU step then has a = e^{−η_effΔt}
-# numerically 0 and degenerates into a Gaussian redraw with variance T·E* at the previous step's
-# energy. That fixed point is close to the Jüttner but is not it (≈ 2 % in ⟨E*⟩ here), so the closed
-# form below would miss for a reason that has nothing to do with the limit being taken. At 10⁻³ the
-# drag time is 3·10⁻³ fm, η_eff·Δt ≈ 0.3 with Δt = 10⁻³, and the step is resolved.
+# D_sT → 0⁺ is taken at D_sT = 10⁻³. There τ_drag = m·D_sT/T² is 3·10⁻³ fm and η_eff·Δt ≈ 0.3, so
+# the step is resolved. At a much smaller D_sT the attenuation e^{−η_effΔt} vanishes and the OU step
+# becomes a Gaussian redraw with variance T·E* at the energy of the previous step. Its fixed point
+# differs from the Jüttner by ≈ 2 % in ⟨E*⟩.
 cases = [
     ("Langevin  (D_sT = $DST)",     (; DsT = DST)),
     ("RTA/BGK   (D_sT = $DST)",     (; DsT = DST, collision_mode = :rta)),
@@ -59,13 +50,11 @@ cases = [
 
 # the closed forms on the plateau
 γ    = 1 / sqrt(1 - V^2)
-p_comov = M * γ * V                                    # cold comoving: p = m·γ·v exactly
-p_free  = γ * (1.0 + V * sqrt(1 + M^2))                # the t0 lab boost, never touched again
+p_comov = M * γ * V                                    # cold comoving, p = m·γ·v
+p_free  = γ * (1.0 + V * sqrt(1 + M^2))                # the initial momentum after the lab boost at t0
 Ttot = 0.30
-# d = 2: these runs carry two momentum rows (the default when `momentum_dimensions` is not
-# given), so the equilibrium they relax to is the 2-D Jüttner and ⟨E*⟩ must be its mean energy.
-# Using the 3-D value here would over-predict by 13 % — the same 2-D/3-D convention offset that
-# `momentum_dimensions = 3` exists to remove (see example 01).
+# These runs carry two momentum rows, the default when `momentum_dimensions` is not given. Their
+# equilibrium is the 2-D Jüttner, so ⟨E*⟩ is its mean energy (d = 2). The 3-D value is 13 % larger.
 p_thermal_comov = γ * V * juttner_mean(p -> sqrt(p^2 + M^2), M, Ttot, 2)   # γv⟨E*⟩
 
 println("closed forms on the v = $V plateau:")
@@ -87,24 +76,18 @@ for (label, kw) in cases
 end
 
 println("""
-read the table:
-  · comoving sits exactly on m·γ·v with sd(p_x) = 0 — a cold blast wave, no thermal width;
-  · D_sT → 0⁺ sits on γ·v·⟨E*⟩ instead — the number printed above the table — and has the thermal
-    width. Same "limit",
-    different answer, because the width does not vanish as the drag time does;
-  · free streaming keeps the boosted initial momentum forever and moves faster than the fluid;
-  · Langevin and RTA both relax towards the boosted Jüttner and differ only in how — same τ_n,
-    different collision operator, which is the comparison the papers are about.
 
-why two of the five are still a δ function at final time, and always will be:
-  comoving and free streaming carry no collision term, so there is no mechanism in either that can
-  broaden a momentum — sd(p_x) = 0.00000 exactly, against 0.92–0.95 for the three that thermalise.
-  The initial condition here is a δ (every particle at r = 8 fm with p_x = 1 GeV, all on the
-  v = 0.5 plateau), so :none simply keeps it for ever and DsT = 0 re-imposes m·γ(r)v(r) every step.
-  Running longer changes nothing. Equilibration is what the other three have — which is why the
-  right-hand panel plots only those three: they are the ones that have a final distribution, and
-  that all three land on one Jüttner from this IC is the point of it. The two fixed cases are in
-  the left panel, as the flat lines they are, and their exact values are in the table above.""")
+  · The comoving run sits on m·γ·v with sd(p_x) = 0. It has no thermal width.
+  · The D_sT → 0⁺ run sits on γ·v·⟨E*⟩ and has the thermal width, which does not vanish with the
+    drag time.
+  · Free streaming keeps the boosted initial momentum and moves faster than the fluid.
+  · Langevin and RTA both relax to the boosted Jüttner, with the same τ_n and different collision
+    operators.
+
+The comoving and the free-streaming run have no collision term that broadens a momentum. Every
+particle starts at r = 8 fm with p_x = 1 GeV on the v = 0.5 plateau, so sd(p_x) = 0 at all times.
+The right panel of the figure therefore shows the three runs that thermalise. They reach the same
+Jüttner. The left panel shows all five.""")
 
 if plots_on()
     pa = plot(; xlabel = "τ [fm]", ylabel = "⟨p_x⟩ [GeV]",
@@ -115,16 +98,8 @@ if plots_on()
     end
     hline!(pa, [p_comov]; ls = :dash, c = :gray, label = "m·γ·v")
     hline!(pa, [p_free];  ls = :dot,  c = :gray, label = "boosted IC")
-    # Only the three CASES that have a collision term are plotted here. `DsT = 0` and `:none`
-    # carry none, so nothing in either can ever broaden a momentum: sd(p_x) = 0.00000 exactly at
-    # final time, against 0.92–0.95 for the three below. The IC is a δ (every particle at r = 8 fm
-    # with p_x = 1 GeV, all on the v = 0.5 plateau) and those two still are that δ — `:none` keeps
-    # the boosted initial momentum for ever, `DsT = 0` re-imposes p = m·γ(r)v(r) every step. They
-    # are not distributions and never become any, so they have no place in a panel of final
-    # distributions; drawing them here only invited the reading that they had failed to
-    # equilibrate. The left panel already carries both, as the flat lines they are, and the table
-    # above prints their exact values. What is left is the actual result: three different
-    # collision operators, one Jüttner.
+    # Only the runs with a collision term are drawn here. The comoving and the free-streaming run
+    # still have a single momentum at the final time, so they have no distribution to plot.
     edges = range(0.0, 4.0; length = 45)
     pb = plot(; xlabel = "|p| [GeV]", ylabel = "density", yscale = :log10,
               title = "the final |p|: three collision operators, one Jüttner",
@@ -132,7 +107,7 @@ if plots_on()
     for k in (1, 2, 4)                                 # Langevin, RTA, DsT → 0⁺
         label, _, _, mf = results[k]
         c, h = hist(vec(sqrt.(sum(abs2, mf; dims = 1))), edges)
-        keep = h .> 0                                  # never draw an empty bin on a log axis
+        keep = h .> 0                                  # no empty bins on the log axis
         plot!(pb, c[keep], h[keep]; c = cols[k], lw = 2, label = label)
     end
     savefig_ex(plot(pa, pb; layout = (1, 2), size = (1200, 460)), "03_four_limits.png")

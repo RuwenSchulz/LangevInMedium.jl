@@ -1,31 +1,27 @@
-# ==============================================================================================
-# test_adaptive_dt.jl — the variable time step (2026-10-12).
+# test_adaptive_dt.jl: the variable time step.
 #
-# Every kernel reads time only as `t0 + step·Δt` (END of the step) or `t0 + (step−1)·Δt` (start),
-# so the drivers run a variable step as the call (step = 1, t0 = t_k, Δt = t_{k+1} − t_k). These
-# checks pin that plumbing and the grid the builder makes:
+# Every kernel reads time only as `t0 + step·Δt` (end of the step) or `t0 + (step−1)·Δt` (start), so the
+# drivers run a variable step as the call (step = 1, t0 = t_k, Δt = t_{k+1} − t_k).
 #
-#   V1  a `time_grid` that is the uniform grid reproduces the fixed-Δt run to float rounding —
-#       same seed, same RNG draws, every kernel on the path (boosts, OU, positions, Bjorken
-#       redshift, η_s). Any kernel handed the wrong (step, Δt, t0) would differ at O(1).
-#   V2  the adaptive grid: starts/ends on the window, lands exactly on every snapshot, respects
-#       η_D·h ≤ drag_tol in the hottest cell, dt_min ≤ h ≤ dt_max, and grows as the medium cools.
-#   V3  free streaming + Bjorken redshift on a strongly non-uniform grid: p_z·τ is conserved to
-#       rounding (the redshift telescopes only if each step uses its own start time).
-#   V4  a stationary bath: the adaptive run holds the Jüttner ⟨p²⟩ at the accuracy the bench
-#       predicts for its η_D·h, and a deliberately coarse tolerance shows the bias it should —
-#       the test can tell a good step from a bad one.
-#   V5  bad input is refused: a grid that misses a snapshot, does not span the window, or is
-#       not increasing; time_grid together with adaptive_dt.
+#   V1  A uniform `time_grid` reproduces the fixed-Δt run to float rounding, with the same seed and the
+#       same random draws, on every kernel path.
+#   V2  The adaptive grid spans the window, lands on every snapshot, respects η_D·h ≤ drag_tol in the
+#       hottest cell and dt_min ≤ h ≤ dt_max, and grows as the medium cools.
+#   V3  Free streaming with the Bjorken redshift on a non-uniform grid conserves p_z·τ to rounding. The
+#       redshift telescopes only if each step uses its own start time.
+#   V4  In a stationary bath the default tolerance holds the Jüttner ⟨p²⟩, and a coarse tolerance shows
+#       the expected bias.
+#   V5  Bad input is refused: a grid that misses a snapshot, does not span the window or is not
+#       increasing, and time_grid together with adaptive_dt.
+#   V6  The GPU driver takes the same steps.
 #
-#   julia --project=Julia Julia/LangevInMedium.jl/test/test_adaptive_dt.jl
-# ==============================================================================================
+#   julia --project=. test/test_adaptive_dt.jl
 using Test, Random, Statistics, LinearAlgebra, QuadGK, LangevInMedium
 
 const M, DST = 1.5, 0.11634
 const HBARC = LangevInMedium.GevInvTofm
 
-"Cooling Gaussian fireball with radial flow (the corpus' flow_bg, longer)."
+"Cooling Gaussian medium with radial flow, as in regression_corpus.jl but longer."
 function flow_bg(; t0 = 0.4, tf = 3.0)
     xg = collect(0.0:0.25:40.0); tg = collect(t0:0.1:(t0 + tf + 0.5))
     Tf = [max(0.12, 0.45 * exp(-r^2 / 60) * (t0 / τ)^(1 / 3)) for r in xg, τ in tg]
@@ -73,7 +69,7 @@ end
     @test grid[1] == t0 && grid[end] == tf
     @test all(>(0), h)
     @test all(h .<= 0.1 * (1 + 1e-12))
-    # snapshots: exactly on t0 + k·si (k = 1…11), then tf (= t0 + 12·si)
+    # snapshots at t0 + k·si (k = 1…11), then tf (= t0 + 12·si)
     @test grid[ss .+ 1] == vcat([t0 + k * si for k in 1:11], tf)
     # η_D·h ≤ tol at the hottest cell of the slices the step touches (the T floor 0.12 is cold)
     ηD(T) = (T^2 / (M * DST)) / HBARC
@@ -81,25 +77,25 @@ end
         j = clamp(searchsortedlast(tg, grid[k]), 1, length(tg) - 1)
         @test ηD(maximum(Tf[:, j])) * h[k] <= tol * (1 + 1e-9)
     end
-    # it grows as the medium cools: late steps ≫ early steps, and far fewer than a fixed 1e-3
+    # it grows as the medium cools and takes far fewer steps than a fixed 1e-3
     @test h[end÷2] > 2 * h[1]
     nfix = round(Int, (tf - t0) / 1e-3)
     @info "V2: adaptive grid" steps = length(h) fixed_1e3 = nfix h_first = h[1] h_last = h[end-1]
     @test length(h) < nfix / 2
 
-    # drag inactive (free streaming / comoving) ⇒ only dt_max
+    # without drag (free streaming, comoving) only dt_max applies
     g2, _ = adaptive_time_grid(Tf, tg; initial_time = t0, final_time = tf, save_interval = si,
                                m = M, DsT = DST, drag_active = false, dt_max = 0.05)
     @test maximum(diff(g2)) <= 0.05 * (1 + 1e-12)
     @test length(g2) - 1 == 120
 
-    # save_interval that does not divide the window: the last snapshot is final_time, nothing dropped
+    # save_interval does not divide the window: the last snapshot is final_time
     g3, s3 = adaptive_time_grid(Tf, tg; initial_time = t0, final_time = 1.75, save_interval = 0.5,
                                 m = M, DsT = DST)
     @test g3[s3 .+ 1] ≈ [0.9, 1.4, 1.75] atol = 1e-14
 end
 
-@testset "V3 free streaming + Bjorken redshift on a non-uniform grid: p_z·τ exact" begin
+@testset "V3 free streaming + Bjorken redshift on a non-uniform grid: p_z·τ conserved" begin
     xg, tg, Tf, Vf = flow_bg(; tf = 3.0)
     rng = MersenneTwister(3); N = 500
     x0 = 2.0 .* randn(rng, 2, N); p0 = randn(rng, 2, N)
@@ -118,13 +114,13 @@ end
 end
 
 @testset "V4 stationary bath: the adaptive step holds the Jüttner ⟨p²⟩" begin
-    # box at T = 0.3: η_D = 2.61 fm⁻¹. The bench measured the 2-row stationary-⟨p²⟩ bias as
-    # 53 %·(ηΔt)^1.56: ≈ 0.04 % at η h = 0.01 and ≈ 3.4 % at 0.2.
+    # Box at T = 0.3, η_D = 2.61 fm⁻¹. With two rows the bias of the stationary ⟨p²⟩ is 53 %·(ηΔt)^1.56,
+    # ≈ 0.04 % at ηh = 0.01 and ≈ 3.4 % at 0.2 (bench_accuracy.jl).
     T = 0.3
     xg = collect(0.0:0.5:400.0); tg = collect(0.0:0.25:12.0)
     Tf = fill(T, length(xg), length(tg)); Vf = zeros(length(xg), length(tg))
     rng = MersenneTwister(5); N = 40_000
-    # start AT the stationary 2-D Jüttner (rejection), so the whole run is stationary
+    # start from the stationary 2-D Jüttner (rejection)
     pmax = 14 * sqrt(M * T + T^2); w(p) = p * exp(-(sqrt(p^2 + M^2) - M) / T)
     wmax = maximum(w, range(1e-6, pmax; length = 4000))
     p0 = zeros(2, N)
@@ -136,7 +132,7 @@ end
         φ = 2π * rand(rng); p0[:, i] .= p .* (cos(φ), sin(φ))
     end
     x0 = zeros(2, N)
-    # the exact 2-D Jüttner ⟨p²⟩, not the sample's (whose own noise is ≈ 0.5 %)
+    # 2-D Jüttner ⟨p²⟩ by quadrature (the sample's own noise is ≈ 0.5 %)
     ref = quadgk(p -> p^2 * w(p), 0, pmax)[1] / quadgk(w, 0, pmax)[1]
     function stationary_p2(tol)
         out = run(xg, tg, Tf, Vf, x0, p0; seed = 2, initial_time = 0.0, final_time = 10.0,
@@ -147,7 +143,7 @@ end
     bad  = stationary_p2(0.2)  / ref - 1
     @info "V4: stationary ⟨p²⟩ bias" good_pct = 100good bad_pct = 100bad
     @test abs(good) < 0.005            # 16 snapshots × 40k particles: noise on the mean ≈ 0.15 %
-    @test bad < -0.015                 # the coarse step shows its (negative) bias
+    @test bad < -0.015                 # the coarse step shows its negative bias
 end
 
 @testset "V5 bad input is refused" begin
@@ -163,8 +159,8 @@ end
     @test out[1] == [0.4, 0.9, 1.4]
 end
 
-# ── V6 the GPU driver takes the same steps ────────────────────────────────────────────────────────
-# CURAND is seedable (`CUDA.seed!`), so the GPU twin of V1 is exact too. Skipped without a GPU.
+# --- V6: the GPU driver takes the same steps ---
+# The device RNG is seedable with `CUDA.seed!`, so the comparison is per particle. Skipped without a GPU.
 const HAVE_GPU = get(ENV, "LIM_NOGPU", "0") != "1" && try
     @eval using CUDA
     Base.invokelatest(() -> CUDA.functional())

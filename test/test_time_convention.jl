@@ -1,29 +1,20 @@
-# ==============================================================================================
-# test_time_convention.jl — when each kernel reads the background (2026-08-31 audit).
+# test_time_convention.jl: the step time at which each kernel reads the background.
 #
-# The engine uses two different step-time conventions, and nothing said so or checked it:
+#   - Every kernel that looks up the background (boosts, forces, positions, RTA, freeze-out latch) reads it at
+#     t₀ + step·Δt, the end of the step.
+#   - `kernel_bjorken_redshift_*` uses τ_a = t₀ + (step−1)·Δt, the start of the step, because
+#     p_z ← p_z·τ_a/(τ_a+Δt) is the free-streaming solution over [τ_a, τ_a+Δt].
 #
-#   · every kernel that looks up the background — both boosts, the force kernel, the position
-#     update, the RTA collision, the freeze-out latch — evaluates it at `t₀ + step·Δt`, the END of
-#     the step, while the state it is applied to is the state at `t₀ + (step−1)·Δt`;
-#   · `kernel_bjorken_redshift_*` uses `τ_a = t₀ + (step−1)·Δt`, the start of the step, and steps
-#     over `[τ_a, τ_a + Δt]`.
+# Together they are consistent to O(Δt), the order of the scheme.
 #
-# The second is not an inconsistency to be repaired: `p_z ← p_z·τ_a/(τ_a+Δt)` is the exact free
-# streaming solution over the interval the particle actually traverses, and it is exact only with
-# the start-of-step τ. The first is an ordinary O(Δt) choice. Together they are consistent to
-# O(Δt), which is the scheme's order anyway — but the mixture should be on the record and pinned,
-# not rediscovered by the next person who compares two conventions at the sub-percent level.
-#
-#   julia --project=Julia Julia/LangevInMedium.jl/test/test_time_convention.jl
-# ==============================================================================================
+#   julia --project=. test/test_time_convention.jl
 using Test, Random, Statistics, LangevInMedium
 const KC = LangevInMedium.KernelsCPU
 
 const M, DST, N = 1.5, 0.11634, 512
 const XG = collect(0.0:0.25:20.0)
 const TG = collect(0.0:0.05:4.0)
-# both fields vary strongly in τ, so reading the wrong step is a large, unmistakable error
+# both fields vary strongly in τ, so reading the wrong step is a large error
 const VF = [0.02*r/(r + 3.0) + 0.10*τ for r in XG, τ in TG]
 const TF = [0.20 + 0.01*r + 0.05*τ    for r in XG, τ in TG]
 
@@ -31,9 +22,8 @@ ring(seed) = (rng = MersenneTwister(seed);
               φ = 2π .* rand(rng, N);
               (vcat((5.0 .* cos.(φ))', (5.0 .* sin.(φ))'), 0.7 .* randn(rng, 2, N)))
 
-@testset "T1 the boosts read the background at t₀ + step·Δt (END of the step)" begin
-    # The Galilean branch is exactly invertible — p∥ ← p∥ − m·v — so the v the kernel used can be
-    # recovered from the output and compared with the field at a specific time. No tolerance games.
+@testset "T1 the boosts read the background at t₀ + step·Δt" begin
+    # The Galilean boost p∥ ← p∥ − m·v is invertible, so the v the kernel used follows from the output.
     pos, mom = ring(1)
     Δt, t0 = 1e-2, 0.30
     for step in (1, 5, 37)
@@ -43,11 +33,11 @@ ring(seed) = (rng = MersenneTwister(seed);
             r = hypot(pos[1, i], pos[2, i])
             v_used = (mom[1, i] - m2[1, i]) * r / (M * pos[1, i])
             @test isapprox(v_used, KC.interpolate_2d_cpu(XG, TG, VF, r, t0 + step*Δt); rtol = 1e-11)
-            # and it is not the start-of-step value (the fields vary enough that this is decisive)
+            # and not the start-of-step value
             @test !isapprox(v_used, KC.interpolate_2d_cpu(XG, TG, VF, r, t0 + (step-1)*Δt); rtol = 1e-4)
         end
     end
-    # step = 0 is the initial lab boost the drivers do before the loop: it must read exactly t₀
+    # step = 0 is the initial lab boost of the drivers and reads t₀
     m3 = copy(mom)
     KC.kernel_boost_to_lab_frame_cpu!(m3, pos, XG, TG, VF, M, N, 0, Δt, t0; relativistic = false)
     for i in 1:N
@@ -58,8 +48,7 @@ ring(seed) = (rng = MersenneTwister(seed);
 end
 
 @testset "T2 the force kernel reads T at t₀ + step·Δt" begin
-    # η_D is written out per particle, and η_D = 1/τ_drag(T), so the T the kernel used is directly
-    # observable — no inversion needed.
+    # η_D = 1/τ_drag(T) is written out per particle, so the T the kernel used is observable.
     pos, mom = ring(2)
     Δt, t0 = 1e-2, 0.30
     T0s, invdT, vals = build_tau_drag_spline(M, DST; Tmin = minimum(TF), Tmax = maximum(TF), nT = 4096)
@@ -77,33 +66,28 @@ end
     end
 end
 
-@testset "T3 the Bjorken redshift uses the START of the step — and that is what makes it exact" begin
-    # τ_a = t₀ + (step−1)Δt, so step `k` maps [t₀+(k−1)Δt, t₀+kΔt]. Chaining the whole run
-    # telescopes to τ₀/τ_final exactly. Had it used the end-of-step τ (like every other kernel),
-    # the product would telescope to (τ₀+Δt)/(τ_final+Δt) — a different, wrong answer.
+@testset "T3 the Bjorken redshift uses the start of the step" begin
+    # Step k maps [t₀+(k−1)Δt, t₀+kΔt], and the run telescopes to τ₀/τ_final. The end-of-step τ would give
+    # (τ₀+Δt)/(τ_final+Δt).
     Δt, t0, nsteps = 1e-3, 0.4, 800
     mom = ones(3, 8); pz0 = copy(mom[3, :])
     for step in 1:nsteps
         KC.kernel_bjorken_redshift_cpu!(mom, 3, step, Δt, t0, 8)
     end
     τf = t0 + nsteps*Δt
-    @test maximum(abs, mom[3, :] ./ pz0 .- t0/τf) < 1e-12          # the exact free-streaming law
-    # the end-of-step alternative gives a measurably different number — so the choice is not cosmetic
+    @test maximum(abs, mom[3, :] ./ pz0 .- t0/τf) < 1e-12          # the free-streaming law
+    # the end-of-step alternative gives a different number
     wrong = prod((t0 + k*Δt)/(t0 + (k+1)*Δt) for k in 1:nsteps)
     @test abs(wrong - t0/τf) > 1e-6
-    # a single step is exactly τ_a/(τ_a+Δt) with τ_a the start time
+    # a single step is τ_a/(τ_a+Δt)
     m1 = ones(3, 2); KC.kernel_bjorken_redshift_cpu!(m1, 3, 7, Δt, t0, 2)
     τa = t0 + 6*Δt
     @test all(isapprox.(m1[3, :], τa/(τa + Δt); rtol = 1e-14))
 end
 
 @testset "T4 the driver is first-order consistent in Δt" begin
-    # Deterministic probe: `momentum_langevin = false` glues the particles to the flow, so the whole
-    # trajectory is a fixed function of the background with no RNG anywhere. Refining Δt must then
-    # converge at first order — the order of the end-of-step background sampling in T1. (A scheme
-    # reading the background at the wrong step is still first order, so this does not identify the
-    # convention; T1/T2 do that. This checks the two conventions do not fight each other into
-    # something inconsistent.)
+    # momentum_langevin = false sets the momenta to the fluid's, so the trajectory is deterministic. Refining Δt
+    # must converge at first order, the order of the end-of-step sampling in T1.
     rg = collect(0.0:0.5:20.0); pg = collect(0.05:0.1:8.0); dens = ones(length(pg), length(rg))
     x0 = 4.0 .* randn(MersenneTwister(9), 2, 2_000); p0 = 0.5 .* randn(MersenneTwister(10), 2, 2_000)
     run(dt) = (t, m, x) = simulate_ensemble_bulk(CPUBackend(), rg, pg, dens, TF, VF, (XG, TG);

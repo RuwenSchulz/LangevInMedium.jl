@@ -1,6 +1,5 @@
 module SimulateCPU
 
-# === Imports ===
 using ProgressMeter
 using Random: randn!
 using ..KernelsCPU
@@ -9,7 +8,6 @@ using ..Transport
 using ..TimeGrid
 using ..KappaLaws: KappaLaw, build_kappa_table
 
-# === Exported Symbols ===
 export simulate_ensemble_bulk_cpu, _snapshot_times, _step_count, _check_time_window,
        _warn_escaped_particles, _validate_transport_inputs, _variable_step_grid,
        _validate_kappa_law
@@ -17,21 +15,10 @@ export simulate_ensemble_bulk_cpu, _snapshot_times, _step_count, _check_time_win
 """
     _step_count(t0, tf, Δt) -> Int
 
-Number of steps in `[t0, tf]`, immune to the binary representation of the endpoints.
-
-Fixed 2026-09-02. This was a bare `floor(Int, (tf − t0)/Δt)`. When the difference is not exactly
-representable — `1.4 − 0.4 = 0.9999999999999999` — the quotient lands a fraction of an ulp below the
-integer and `floor` takes a whole step off. Usually that is one step of 10⁻³ fm and nobody notices;
-the damage is that it also breaks `steps % save_every == 0`, and then `_snapshot_times` drops the
-entire trailing save interval and blames `save_interval` for "not dividing the evolution".
-Measured worst case: t0 = 0.4, tf = 1.4, Δt = 10⁻³, `save_interval` = 0.5 kept 501 of 1000 steps —
-half the requested history, silently, with a warning pointing at the wrong cause.
-
-The snap tolerance is 64 ulps of the quotient (≈ 9·10⁻¹⁰ at q = 1.26·10⁵), which is ~4 orders above
-any representation error and ~3 below any shortfall a caller could mean. It does change runs whose
-window was previously mis-floored: AttractorHydro's portrait (0.4 → 13.0 at Δt = 10⁻⁴) goes
-125 999 → 126 000 steps and 1260 → 1261 snapshots. LP1's 12.6 fm and O+O's 7.6 fm divide exactly and
-are untouched.
+Number of steps in `[t0, tf]`. `(tf − t0)/Δt` can land a fraction of an ulp below an integer
+(`1.4 − 0.4 = 0.9999999999999999`), so a plain `floor` would lose a whole step and with it the last
+save interval. The quotient is snapped up when it is within 64 ulps of the next integer (≈ 9·10⁻¹⁰ at
+1.26·10⁵ steps), far below any shortfall a caller could mean.
 """
 function _step_count(t0::Real, tf::Real, Δt::Real)
     q = (Float64(tf) - Float64(t0)) / Float64(Δt)
@@ -46,20 +33,15 @@ end
 """
     _check_time_window(t0, tf, tgrid)
 
-Warn when the requested evolution leaves the tabulated time axis.
-
-Added 2026-09-02. `interpolate_2d_*` clamps every query into the table — right for a particle
-leaving the fireball rim, wrong for a run that outlives the hydro output. Past `tgrid[end]` the
-medium freezes at its last tabulated slice and the run continues, with no error and no warning, on
-both backends (measured: a table ending at τ = 2 integrated to τ = 6 kept evolving in the τ = 2
-medium). A warning, not an error: freezing the medium is occasionally what a caller wants, and
-AttractorMomentum's own driver already validates the window before calling.
+Warn when the requested evolution leaves the tabulated time axis. The interpolation clamps to the
+table, so beyond `tgrid[end]` the medium stays frozen at its last slice. This is a warning and not an
+error, because a frozen medium can be what the caller wants.
 """
 function _check_time_window(t0::Real, tf::Real, tgrid)
     lo = Float64(first(tgrid)); hi = Float64(last(tgrid))
     tol = 1e-9 * max(1.0, abs(hi - lo))
     if Float64(t0) < lo - tol || Float64(tf) > hi + tol
-        @warn "simulate_ensemble_bulk: the requested window leaves the tabulated time axis — the background is CLAMPED (frozen) outside it, silently" requested = (Float64(t0), Float64(tf)) tabulated = (lo, hi)
+        @warn "simulate_ensemble_bulk: the requested window leaves the tabulated time axis; the background is frozen outside it" requested = (Float64(t0), Float64(tf)) tabulated = (lo, hi)
     end
     return nothing
 end
@@ -67,12 +49,9 @@ end
 """
     _warn_escaped_particles(positions, xgrid)
 
-Warn if any particle finished outside the tabulated radial axis, where `T` and `v` are frozen at
-their rim values — an effectively infinite fireball. Added 2026-09-02 with `_check_time_window`;
-NO `maxlog`: both are once-per-run diagnostics, and `maxlog` is keyed by source location, so it
-would silence every call after the first in a campaign that drives the engine many times;
-measured on a table cut at r = 8 fm, 16.2 % of a 20 000-particle ensemble ended outside it, out to
-r = 15.2 fm. One pass over the final positions only, so it costs nothing per step.
+Warn if particles finished outside the tabulated radial axis, where `T` and `v` keep their rim values.
+One pass over the final positions. The warning has no `maxlog`, which would count per source line
+and so report only the first of many runs in a session.
 """
 function _warn_escaped_particles(positions::AbstractMatrix, xgrid)
     N = size(positions, 2)
@@ -90,7 +69,7 @@ function _warn_escaped_particles(positions::AbstractMatrix, xgrid)
         r > rmaxseen && (rmaxseen = r)
     end
     if cnt > 0
-        @warn "simulate_ensemble_bulk: particles finished OUTSIDE the tabulated radial axis — they were dragged at the rim T and v, i.e. in an infinite fireball" escaped = cnt of_N = N fraction = round(cnt / N; digits = 4) r_max_reached = round(rmaxseen; digits = 3) xgrid_end = rmax
+        @warn "simulate_ensemble_bulk: particles finished outside the tabulated radial axis, where T and v keep their rim values" escaped = cnt of_N = N fraction = round(cnt / N; digits = 4) r_max_reached = round(rmaxseen; digits = 3) xgrid_end = rmax
     end
     return nothing
 end
@@ -98,19 +77,15 @@ end
 """
     _validate_transport_inputs(m, DsT)
 
-Added 2026-09-02. `tau_drag` returns 0.0 for any non-positive `m`, `T` or `DsT`, and every kernel
-reads `τ ≤ 0` as `η_D = κ = 0`. So a mistyped mass or a negative `D_sT` used to produce a
-free-streaming run indistinguishable from a Langevin run except by its numbers — measured, `m = 0`,
-`m = −1.5` and `DsT = −0.1` all left ⟨p²⟩ frozen to 1e-9, with nothing said. Both are now refused.
-
-`DsT == 0` stays legal and is not free streaming: it is the comoving limit (`p = m·γ·v`, every
-particle handed the fluid's momentum). Ask for free streaming with `collision_mode = :none`.
+Refuse `m ≤ 0` and `DsT < 0`. For these `tau_drag` returns 0, which the kernels read as
+`η_D = κ = 0`, so the run would free-stream. `DsT == 0` is allowed: it is the comoving limit
+`p = m·γ·v`. Free streaming is `collision_mode = :none`.
 """
 function _validate_transport_inputs(m::Real, DsT::Real)
     (isfinite(m) && m > 0) ||
-        error("simulate_ensemble_bulk: m = $m is not a positive mass. A non-positive mass makes tau_drag return 0, which every kernel reads as η_D = κ = 0 — the run would free-stream silently.")
+        error("simulate_ensemble_bulk: m = $m is not a positive mass (tau_drag would return 0 and the run would stream freely).")
     (isfinite(DsT) && DsT >= 0) ||
-        error("simulate_ensemble_bulk: DsT = $DsT is negative. A negative D_sT makes tau_drag return 0, which every kernel reads as η_D = κ = 0 — the run would free-stream silently. For free streaming pass collision_mode = :none; for the comoving limit pass DsT = 0.")
+        error("simulate_ensemble_bulk: DsT = $DsT is negative (tau_drag would return 0 and the run would stream freely). For free streaming pass collision_mode = :none; for the comoving limit pass DsT = 0.")
     return nothing
 end
 
@@ -118,12 +93,11 @@ end
     _validate_kappa_law(kappa_law; dimensions, relativistic, collision_mode, momentum_langevin, DsT,
                         adaptive_dt, integrator_mode)
 
-Refuse every combination in which a `kappa_law` would be silently ignored or would not mean what it
-says (2026-10-24). The law is a statement about the relativistic Langevin operator in the Cartesian
-rest frame, so: not in radial mode (one momentum row has no transverse direction), not with
-`relativistic = false` (its stationary state is the Jüttner), not under `:rta`/`:none` or the
-comoving limit (no Langevin step to modify), and not with `adaptive_dt` (the grid is built from the
-constant-κ drag; pass a `time_grid` instead) or the GPU's drift-midpoint `integrator_mode = 1`.
+Refuse the combinations in which a `kappa_law` would have no effect or no meaning. The law belongs to
+the relativistic Langevin operator in the Cartesian rest frame. Radial mode has no transverse
+direction, `relativistic = false` does not have the Jüttner as its stationary state, and `:rta`,
+`:none` and the comoving limit have no Langevin step. `adaptive_dt` builds its grid from the
+constant-κ drag (pass a `time_grid` instead). The GPU's `integrator_mode = 1` is not implemented.
 """
 function _validate_kappa_law(kappa_law; dimensions, relativistic, collision_mode, momentum_langevin,
                              DsT, adaptive_dt, integrator_mode = 0)
@@ -141,26 +115,15 @@ end
 """
     _snapshot_times(t0, tf, Δt, steps, save_every, num_saves)
 
-Times of the `num_saves + 1` stored snapshots. Snapshot k (k = 0…num_saves) is taken after step
-k·save_every, i.e. at t0 + k·save_every·Δt. Returns the historical `range(t0, tf, length)` when
-that is exact (steps divisible by save_every, and steps·Δt = tf − t0 to 10⁻⁹ relative) so existing
-outputs are unchanged; otherwise the true times, with a warning that names what was dropped: the
-last `steps − num_saves·save_every` steps, or (Δt not dividing the window) the time between the
-last step and tf.
-
-NO `maxlog`, for the reason given at `_warn_escaped_particles`: this is a once-per-run diagnostic
-and `maxlog` is keyed by source location, so it silenced every run after the first in a campaign
-that drives the engine many times. Measured 2026-09-15 with `maxlog = 1` still in place: five
-consecutive calls at t0 = 0.4, tf = 1.4, Δt = 10⁻³, save_interval = 0.5 each returned history only
-out to 0.9 fm — half the requested evolution — and only the first said so. Dropping history
-silently is exactly what this warning exists to prevent.
+Times of the `num_saves + 1` stored snapshots. Snapshot k is taken after step k·save_every, at
+t0 + k·save_every·Δt. When the steps fill the window (steps divisible by save_every, and
+steps·Δt = tf − t0 to 10⁻⁹ relative) this is `range(t0, tf, length)`. Otherwise the true times are
+returned, with a warning that says what is missing: the last `steps − num_saves·save_every` steps,
+or the time between the last step and tf. No `maxlog`, as in `_warn_escaped_particles`.
 """
 function _snapshot_times(t0, tf, Δt, steps, save_every, num_saves)
-    # The historical range is exact only when the steps also fill the window. With (tf − t0)/Δt not a
-    # whole number, `_step_count` floors it, the run stops short of tf, and claiming tf stretched the
-    # axis (t0 = 0, tf = 1.05, Δt = 0.1, save every 5: [0, 0.525, 1.05] for snapshots at 0, 0.5, 1.0;
-    # patrol F37, 2026-11-06). The tolerance is far above `_step_count`'s 64-ulp snap, so every window
-    # that divides keeps this branch bit for bit.
+    # The range is exact only if the steps also fill the window. If Δt does not divide tf − t0, the
+    # run stops short of tf. The tolerance is far above the 64-ulp snap of `_step_count`.
     whole = abs(steps * Δt - (tf - t0)) <= 1e-9 * abs(tf - t0)
     if steps % save_every == 0 && whole
         return range(t0, tf, length = num_saves + 1)
@@ -179,16 +142,15 @@ end
     _variable_step_grid(time_grid, adaptive_dt, T_field, tgrid; initial_time, final_time, save_interval, ...)
         -> (grid, save_steps) | (nothing, nothing)
 
-`(nothing, nothing)` when neither a `time_grid` nor `adaptive_dt` was asked for — the fixed-Δt loop.
-Otherwise the step boundaries and the steps after which to snapshot (timegrid.jl). Shared by the
-CPU and GPU drivers so the two cannot build different grids from the same call.
+The step boundaries and the steps after which to take a snapshot (timegrid.jl), or
+`(nothing, nothing)` for a fixed Δt. Used by the CPU and the GPU driver.
 """
 function _variable_step_grid(time_grid, adaptive_dt::Bool, T_field, tgrid;
                              initial_time, final_time, save_interval, m, DsT, drag_active::Bool,
                              adaptive_drag_tol, adaptive_bg_tol, dt_min, dt_max,
                              DsT_linear, DsT_slope, DsT_offset, Tfo, DsT_quad, DsT_Tref)
     if time_grid !== nothing
-        adaptive_dt && error("simulate_ensemble_bulk: pass time_grid OR adaptive_dt = true, not both")
+        adaptive_dt && error("simulate_ensemble_bulk: pass either time_grid or adaptive_dt = true")
         return Float64.(collect(time_grid)), check_time_grid(time_grid, initial_time, final_time, save_interval)
     end
     adaptive_dt || return nothing, nothing
@@ -225,69 +187,58 @@ function simulate_ensemble_bulk_cpu(
     V2Evolutionn::Union{Nothing, AbstractMatrix} = nothing,
     psi2::Float64 = 0.0,
     relativistic::Bool = true,
-    # 0 ⇒ momentum rows = `dimensions` (the coupled, bit-identical default). 3 with dimensions=2 adds
-    # a longitudinal p_z to the transverse-plane run — see the note above append_thermal_pz in utils.jl.
+    # 0: momentum rows = `dimensions`. 3 with dimensions = 2 adds a longitudinal p_z (utils.jl).
     momentum_dimensions::Int = 0,
-    # dp_z/dτ = −p_z/τ between kicks (Bjorken longitudinal free-streaming); needs momentum_dimensions=3.
+    # dp_z/dτ = −p_z/τ between kicks; needs momentum_dimensions = 3
     bjorken_redshift::Bool = false,
-    # Where the Bjorken redshift acts (2026-09-22). `:lrf` (default, every shipped product) scales p_z
-    # after the boost to the rest frame; the back-boost then uses the reduced E*, so the lab transverse
-    # momentum falls by γ·v·δE* every step — a spurious force −u^r p_z²/(τE*) in the fluid frame whose
-    # current is −n D_s κ₂ u^r/τ, κ₂ = ⟨p_x²p_z²/E²⟩/T² (≈0.9). Free streaming conserves the lab p_T,
-    # which `:lab` does: p_z is scaled on the lab momenta before the boost. Identical with no flow.
+    # Where the Bjorken redshift acts. `:lrf` scales p_z after the boost to the rest frame. The boost
+    # back then uses the reduced E*, so with transverse flow the lab p_⊥ falls by γ·v·δE* per step.
+    # In the fluid frame this is a spurious force −u^r p_z²/(τE*), with a current −n D_s κ₂ u^r/τ,
+    # κ₂ = ⟨p_x²p_z²/E²⟩/T² ≈ 0.9. `:lab` scales p_z on the lab momenta before the boost and conserves
+    # the lab p_⊥, as free streaming does. Without flow the two agree. `:lrf` is the default so that
+    # earlier outputs reproduce.
     bjorken_frame::Symbol = :lrf,
-    # kick per the particle's proper time (Δt* = Δt·E*/E_lab) — removes the lab-simultaneity
-    # ν^r artifact on flowing backgrounds; default false = production byte-identical.
+    # kick over the particle's proper time Δt* = Δt·E*/E_lab (kernels_cpu.jl)
     proper_time_kicks::Bool = false,
-    # how the p_z row is initialised: :thermal (shipped; the local Jüttner conditional) or
-    # :comoving (p_z* = 0, the free-streaming IC). See `append_pz` in utils.jl. Default keeps
-    # every existing product bit-identical.
+    # p_z row at t0: :thermal (local Jüttner conditional) or :comoving (p_z* = 0); see `append_pz`
     pz_init::Symbol = :thermal,
-    # accumulate the spacetime rapidity η_s (dη_s/dτ = (1/τ)(p_z*/E*)) and return its history as a
-    # fourth element. η_s is a passenger — nothing reads it — so this cannot move any other number;
-    # with it, y_lab = η_s + atanh(p_z*/E*). Needs momentum_dimensions = 3 and initial_time > 0.
+    # accumulate η_s (dη_s/dτ = (1/τ)(p_z*/E*)) and return its history as a fourth element. Nothing in
+    # the dynamics reads it. Needs momentum_dimensions = 3 and initial_time > 0.
     track_eta_s::Bool = false,
-    # Variable time step (2026-10-12). `adaptive_dt = true` builds the step boundaries from the
-    # background with `adaptive_time_grid` (timegrid.jl: η_D·h ≤ adaptive_drag_tol in the hottest
-    # cell, h·|∂τ η_D| ≤ adaptive_bg_tol·η_max, dt_min ≤ h ≤ dt_max); `time_grid` hands them in
-    # directly. Either way `Δt` is unused and snapshots land exactly on t0 + k·save_interval and on
-    # final_time. Default: neither ⇒ the fixed-Δt loop, bit-identical to before.
+    # Variable step. `adaptive_dt = true` builds the step boundaries from the background with
+    # `adaptive_time_grid` (timegrid.jl); `time_grid` passes them in. `Δt` is then unused and the
+    # snapshots land on t0 + k·save_interval and on final_time.
     adaptive_dt::Bool = false,
     adaptive_drag_tol::Float64 = 0.01,
     adaptive_bg_tol::Float64 = 0.01,
     dt_min::Float64 = 1e-5,
     dt_max::Float64 = 0.1,
     time_grid::Union{Nothing, AbstractVector} = nothing,
-    # κ_L(p, T) ≠ κ_T(p, T) (kappa_law.jl). `nothing` = the constant isotropic κ, whose kernel is
-    # untouched — a run without a law is bit-identical to before.
+    # κ_L(p, T) ≠ κ_T(p, T) (kappa_law.jl); nothing: constant isotropic κ
     kappa_law::Union{Nothing, KappaLaw} = nothing)
 
-    # === Setup and Preallocation ===
-    # 2026-09-02: refuse the inputs that used to degrade to silent free streaming, and say so
-    # when the requested window leaves the background table (both are new; see the helpers above).
+    # --- input checks ---
     _validate_transport_inputs(m, DsT)
     bjorken_frame in (:lrf, :lab) || error("simulate_ensemble_bulk: bjorken_frame must be :lrf or :lab, got $(bjorken_frame)")
     _validate_kappa_law(kappa_law; dimensions, relativistic, collision_mode, momentum_langevin, DsT,
                         adaptive_dt = adaptive_dt && time_grid === nothing)
-    # SpaceTimeGrid[end], not [2]: on a 3-element (x, y, t) grid the second entry is the Y axis,
-    # and checking the run window against it is silently vacuous whenever the box happens to
-    # bracket the times.
+    # SpaceTimeGrid[end] is the time axis for both (x, t) and (x, y, t) grids
     _check_time_window(initial_time, final_time, SpaceTimeGrid[end])
     total_time = final_time - initial_time
-    # `:none` = free streaming; see the note below where it is used.
+    # `:none` is free streaming. `DsT = 0` and `momentum_langevin = false` are the comoving limit.
     free_stream = collision_mode === :none
-    # grid === nothing ⇒ the fixed-Δt loop. Otherwise step k runs from grid[k] to grid[k+1] and the
-    # snapshots are taken after the steps in save_steps (timegrid.jl).
+    # grid === nothing: fixed Δt. Otherwise step k runs from grid[k] to grid[k+1] and the snapshots are
+    # taken after the steps in save_steps (timegrid.jl).
     grid, save_steps = _variable_step_grid(time_grid, adaptive_dt, TemperatureEvolutionn,
         SpaceTimeGrid[end]; initial_time, final_time, save_interval, m, DsT,
         drag_active = momentum_langevin && DsT > 0.0 && !free_stream,
         adaptive_drag_tol, adaptive_bg_tol, dt_min, dt_max,
         DsT_linear, DsT_slope, DsT_offset, Tfo, DsT_quad, DsT_Tref)
     if grid === nothing
-        steps = _step_count(initial_time, final_time, Δt)     # ulp-tolerant; was a bare floor()
+        steps = _step_count(initial_time, final_time, Δt)
         steps >= 1 || error("simulate_ensemble_bulk: final_time − initial_time = $total_time is shorter than Δt = $Δt (no step to take)")
-        # save_interval == total time can give round(save/Δt) = floor(total/Δt) + 1 ⇒ num_saves = 0 and a
-        # crash in `range(..., length = 1)`; clamp so that the last snapshot is always taken.
+        # With save_interval == total time, round(save/Δt) can exceed the number of steps, so clamp it
+        # to take the last snapshot.
         save_every = min(round(Int, save_interval / Δt), steps)
         save_every >= 1 || error("simulate_ensemble_bulk: save_interval = $save_interval is shorter than Δt = $Δt")
         num_saves = div(steps, save_every)
@@ -296,25 +247,16 @@ function simulate_ensemble_bulk_cpu(
         steps = length(grid) - 1
         save_every = 0
         num_saves = length(save_steps)
-        save_slot = zeros(Int, steps)          # save_slot[k] = history index written after step k (0 = none)
+        save_slot = zeros(Int, steps)          # history index written after step k (0 = none)
         for (i, k) in enumerate(save_steps)
             save_slot[k] = i + 1
         end
     end
 
-    # `:none` = free streaming (2026-09-02). It exists because the tree had no way to ask for it:
-    # `DsT = 0` is the comoving limit (p = m·γ·v) and `momentum_langevin = false` is the same limit,
-    # while the only thing that actually free-streamed was a negative DsT — by accident, through
-    # `tau_drag ≤ 0 ⇒ η_D = κ = 0`, which is now refused. Three call sites in the tree asked for
-    # "free streaming" and got the comoving limit; see docs/NOTES.md "The LIMITS and the INPUT CONTRACT".
-    # (`free_stream` itself is set above, before the time grid, which needs it.)
-
-    # --- background geometry: dispatched on what was handed in, never on a flag ---
-    # A 2-tuple (xgrid, tgrid) with a matrix T is the shipped radial background. A 3-tuple
-    # (xgrid, ygrid, tgrid) with a 3-D T and a (u^x, u^y) pair is a genuine function of the
-    # transverse plane. Dispatching on the data rather than on a keyword means the radial path
-    # cannot be reached by accident and the 2-D path cannot be half-selected: a 3-D table with a
-    # 2-tuple grid is a shape error, not a silently different physics run.
+    # --- background geometry ---
+    # It follows from the data. A 2-tuple (xgrid, tgrid) with a matrix T is a radial background. A
+    # 3-tuple (xgrid, ygrid, tgrid) with a 3-D T and a (u^x, u^y) pair is a function of the transverse
+    # plane. A 3-D table with a 2-tuple grid is a shape error.
     local xgrid, ygrid, tgrid, VxField, VyField
     if length(SpaceTimeGrid) == 3
         xgrid, ygrid, tgrid = SpaceTimeGrid
@@ -322,12 +264,12 @@ function simulate_ensemble_bulk_cpu(
             "simulate_ensemble_bulk: a 3-element SpaceTimeGrid selects the 2-D background, so the " *
             "temperature table must be T[x, y, t] (got ndims = $(ndims(TemperatureEvolutionn)))")
         (VelocityEvolutionn isa Union{Tuple,AbstractVector} && length(VelocityEvolutionn) == 2) || error(
-            "simulate_ensemble_bulk: the 2-D background needs the flow as a VECTOR, i.e. " *
+            "simulate_ensemble_bulk: the 2-D background needs the flow as a vector, i.e. " *
             "(u_x, u_y) tables of size (nx, ny, nt); got $(typeof(VelocityEvolutionn))")
         VxField, VyField = VelocityEvolutionn
         V2Evolutionn === nothing || error(
-            "simulate_ensemble_bulk: V2Evolution is an ad-hoc stand-in for exactly the anisotropy " *
-            "a 2-D background carries properly; using both would count it twice")
+            "simulate_ensemble_bulk: V2Evolution and a 2-D background both describe the azimuthal " *
+            "anisotropy; pass only one of them")
         size(VxField) == size(TemperatureEvolutionn) == size(VyField) || error(
             "simulate_ensemble_bulk: T, u_x and u_y must share the table shape " *
             "$(size(TemperatureEvolutionn)) / $(size(VxField)) / $(size(VyField))")
@@ -338,23 +280,18 @@ function simulate_ensemble_bulk_cpu(
         xgrid, tgrid = SpaceTimeGrid
         ygrid = nothing; VxField = nothing; VyField = nothing
     end
-    # the tables the kernels read for a scalar magnitude (temperature always; flow only for
-    # proper_time_kicks) plus the vector pair, bundled once so no call site can pass a subset
+    # the 2-D background tables, passed to the kernels together
     bg2d = (; ygrid = ygrid, VxField = VxField, VyField = VyField)
-    # kernels that only need the flow magnitude (proper_time_kicks) take `Vfield`, a matrix.
-    # On the 2-D path the magnitude is derived from the vector pair instead, so the scalar
-    # table is absent rather than a tuple the kernel signature would reject.
+    # The scalar flow table for proper_time_kicks. On a 2-D background the kernels take |v| from the
+    # (u^x, u^y) pair instead.
     Vfield_scalar = ygrid === nothing ? VelocityEvolutionn : nothing
 
-    # For `dimensions == 1` we still evolve a *radial* degree of freedom in the
-    # transverse plane. Sampling directly in polar (r,φ) on the grid can create
-    # small-r artifacts; instead we default to Cartesian (x,y) sampling and then
-    # collapse to r = √(x²+y²) and p_r = p·ê_r.
+    # For dimensions == 1 the radial degree of freedom is sampled in Cartesian (x, y) and reduced to
+    # r = √(x² + y²) and p_r = p·ê_r, which avoids small-r artefacts of sampling on the polar grid.
     do_cartesian_sampling = cartesian_spatial_sampling === nothing ? (dimensions == 1 || dimensions >= 2) : cartesian_spatial_sampling
 
-    # Initial sampling: use pre-sampled particles when x_init/p_init are provided
-    # (e.g., anisotropic ICs with a radial momentum boost). Otherwise sample from
-    # the density matrix, optionally with antithetic pairs for variance reduction.
+    # Initial particles: x_init/p_init if given, otherwise sampled from the density matrix, optionally
+    # with antithetic momentum pairs.
     if x_init !== nothing && p_init !== nothing
         x_matrix = Matrix{Float64}(x_init)
         p_matrix = Matrix{Float64}(p_init)
@@ -387,21 +324,18 @@ function simulate_ensemble_bulk_cpu(
         x_matrix, p_matrix = sample_particles_from_FONLL(r_grid_Langevin, p_grid_Langevin, heavy_quark_density, N_particles;
             cartesian_spatial_sampling = do_cartesian_sampling)
     end
-    
+
     if dimensions == 1
         radial_mode = true
-    else 
+    else
         radial_mode = false
     end
 
     if radial_mode
         # --- radial reduction ---
-        # compute r = sqrt(x^2 + y^2)
         r_samples = sqrt.(x_matrix[1, :].^2 .+ x_matrix[2, :].^2)
 
-        # At r≈0 the radial direction ê_r is undefined. Do not compute p_r=(x·p)/r
-        # with r≈0 (it creates huge/garbage p_r). Instead, for very small r we
-        # choose a random unit vector in the transverse plane.
+        # ê_r is undefined at r = 0, so use a random unit vector for very small r.
         dr0 = (length(r_grid_Langevin) >= 2) ? abs(float(r_grid_Langevin[2] - r_grid_Langevin[1])) : 0.0
         r_axis_eps = max(1e-12, 0.5 * dr0)
 
@@ -423,35 +357,32 @@ function simulate_ensemble_bulk_cpu(
             end
         end
 
-        # p_r = p⃗ · ê_r (finite even at r=0 with the above convention)
+        # p_r = p⃗ · ê_r
         p_r_samples = ex .* p_matrix[1, :] .+ ey .* p_matrix[2, :]
 
-        # reshape to shape [1, N]
+        # shape (1, N)
         positions = reshape(r_samples, 1, :)
         momenta   = reshape(p_r_samples, 1, :)
 
     else
-        # --- full Cartesian mode ---
+        # --- Cartesian mode ---
         positions = copy(x_matrix)
         momenta   = copy(p_matrix)
     end
 
-    # --- momentum dimensionality (p_z on the transverse plane) ---
+    # --- momentum rows (p_z on the transverse plane) ---
     pdim = momentum_dimensions <= 0 ? dimensions : momentum_dimensions
     check_momentum_dims(dimensions, pdim, radial_mode, bjorken_redshift, initial_time;
                         pz_init = pz_init, track_eta_s = track_eta_s)
     if size(momenta, 1) < pdim
-        # sampled momenta are LRF momenta at this point (the lab boost follows below), so both
-        # completions are statements in the local rest frame: :thermal draws the local Jüttner
-        # conditional at T(r, τ0), :comoving sets p_z* = 0 (free-streamed from the production
-        # point). See `append_pz`.
+        # The sampled momenta are rest-frame momenta here (the lab boost follows below), so p_z is set
+        # in the local rest frame; see `append_pz`.
         momenta = append_pz(pz_init, momenta, positions, m,
             ygrid === nothing ?
                 (r -> interpolate_2d_cpu(xgrid, tgrid, TemperatureEvolutionn, r, initial_time)) :
                 (r -> error("unreachable: T_of_xy is supplied on a 2-D background"));
             antithetic = antithetic_momenta && x_init === nothing,
-            # on a 2-D background the local temperature is not a function of the radius, so the
-            # p_z completion is handed the particle's own (x, y) instead
+            # on a 2-D background the local temperature depends on (x, y), not on r alone
             T_of_xy = ygrid === nothing ? nothing :
                 ((x, y) -> interpolate_3d_cpu(xgrid, ygrid, tgrid, TemperatureEvolutionn,
                                               x, y, initial_time)))
@@ -460,12 +391,10 @@ function simulate_ensemble_bulk_cpu(
 
     momenta_history = zeros(Float64, pdim, N_particles, num_saves + 1)
     position_history = zeros(Float64, dimensions, N_particles, num_saves + 1)
-    # η_s starts at 0 for every particle on purpose: the engine accumulates only the change, and
-    # the production value η_s(τ0) is applied afterwards by convolution (it cannot enter the
-    # dynamics, so it must not enter the run).
+    # η_s starts at 0: the run accumulates the change, and the production value η_s(τ0) enters
+    # afterwards by convolution
     eta_s         = track_eta_s ? zeros(Float64, N_particles) : Float64[]
     eta_s_history = track_eta_s ? zeros(Float64, N_particles, num_saves + 1) : zeros(Float64, 0, 0)
-
 
     kernel_boost_to_lab_frame_cpu!(
     momenta, positions, xgrid, tgrid,
@@ -475,7 +404,7 @@ function simulate_ensemble_bulk_cpu(
     momenta_history[:,:,1] .= momenta
     position_history[:, :, 1] .= positions
 
-    # Working buffers
+    # working buffers
     p_mags              = zeros(N_particles)
     p_units             = zeros(pdim, N_particles)
     ηD_vals             = zeros(N_particles)
@@ -486,16 +415,14 @@ function simulate_ensemble_bulk_cpu(
     ξ                   = randn(pdim, N_particles)
     random_directions   = randn(pdim, N_particles)
 
-    # Normalize random directions
     norm_factors = sqrt.(sum(random_directions .^ 2, dims=1))
     random_directions ./= norm_factors
 
-    # === Precompute τn(T) spline (main3 logic) ===
-    # Only needed when we actually run momentum Langevin with DsT > 0.
+    # --- transport-time splines, needed for the Langevin and RTA steps ---
     tau_Tmin::Float64 = 0.0
     tau_invdT::Float64 = 1.0
     tau_vals = Float64[0.0, 0.0]
-    # RTA/BGK needs the current time, not the drag — see build_taun_current_spline.
+    # the RTA step uses the current time; see build_taun_current_spline
     taun_vals = Float64[0.0, 0.0]
     if momentum_langevin && DsT > 0.0 && !free_stream
         Tmin = max(float(minimum(TemperatureEvolutionn)), 0.0)
@@ -519,40 +446,32 @@ function simulate_ensemble_bulk_cpu(
                 DsT_Tref = DsT_Tref)
         end
     end
-    # the κ_L/κ_T table over the same temperature range as the drag spline (kappa_law.jl)
+    # κ_L/κ_T table over the temperature range of the drag spline (kappa_law.jl)
     ktab = kappa_law === nothing ? nothing :
         build_kappa_table(kappa_law, m, pdim;
             Tmin = max(float(minimum(TemperatureEvolutionn)), 0.0),
             Tmax = float(maximum(TemperatureEvolutionn)))
 
-
-    # === Langevin Time Evolution Loop ===
+    # --- time evolution ---
     @showprogress 10 "Running Langevin CPU simulation..." for step in 1:steps
-        # The step's own (kstep, h, tk), so that every kernel's `tk + kstep·h` is the END of the step
-        # and `tk + (kstep−1)·h` its start. Fixed Δt: exactly the old (step, Δt, initial_time), so the
-        # arithmetic — and every output — is bit-identical. Variable step: (1, t_{k+1} − t_k, t_k).
+        # Kernels read time as tk + kstep·h (end of step) or tk + (kstep − 1)·h (start of step).
+        # Fixed Δt: (step, Δt, initial_time). Variable step: (1, t_{k+1} − t_k, t_k).
         if grid === nothing
             kstep = step; h = Δt; tk = initial_time
         else
             kstep = 1; tk = grid[step]; h = grid[step + 1] - grid[step]
         end
 
-        # ⚡ randn!(ξ) in place — `ξ .= randn(pdim, N)` allocated a fresh N×pdim matrix every step.
-        # Same RNG stream, same values, same order ⇒ bit-identical. Skipped under `:none`, whose
-        # only consumer of randomness is the initial sampler.
+        # in place; not needed under `:none`
         free_stream || randn!(ξ)
 
-        # 0. Bjorken redshift on the lab momenta (bjorken_frame = :lab): lab p_T is conserved, as in
-        #    free streaming; the boost below then sees the reduced E_lab.
+        # 0. Bjorken redshift on the lab momenta (bjorken_frame = :lab)
         if bjorken_redshift && bjorken_frame === :lab
             kernel_bjorken_redshift_cpu!(momenta, 3, kstep, h, tk, N_particles)
         end
 
-        # 1. Boost momenta to local rest frame.
-        # `collision_mode = :none` is free streaming (added 2026-09-02): no drag, no noise, and no
-        # frame change either — the lab momenta are constant, so the boost pair would be a round
-        # trip whose only effect is the γ = 1/√(1−v²+1e-10) contraction (≈1e-10 per step). Skipping
-        # it makes free streaming exact. Everything below is bit-identical when free_stream = false.
+        # 1. Boost to the local rest frame. Under `:none` the lab momenta are constant and the boost pair
+        # is skipped, since its γ regularisation would contract them by ≈ 1e-10 per step.
         if !free_stream
             kernel_boost_to_rest_frame_cpu!(
                 momenta, positions, xgrid, tgrid,
@@ -560,16 +479,14 @@ function simulate_ensemble_bulk_cpu(
                 V2Evolution = V2Evolutionn, psi2 = psi2, relativistic = relativistic, ygrid = bg2d.ygrid, VxField = bg2d.VxField, VyField = bg2d.VyField)
         end
 
-        # 1b. Longitudinal redshift of p_z in the LRF (bjorken_frame = :lrf, the shipped ordering).
-        # p_z itself is invariant under the transverse boost, but E* is not held by the back-boost:
-        # this ordering lowers the lab p_T by γ·v·δE* per step (see the bjorken_frame note above).
-        # dp_z/dτ = −p_z/τ IS the longitudinal free-streaming law, so it belongs in the :none path too.
+        # 1b. Bjorken redshift of p_z in the rest frame (bjorken_frame = :lrf; see the keyword above).
+        # It is the longitudinal free-streaming law, so it also applies under `:none`.
         if bjorken_redshift && bjorken_frame === :lrf
             kernel_bjorken_redshift_cpu!(momenta, 3, kstep, h, tk, N_particles)
         end
 
         if free_stream
-            # nothing to do: the momenta are already the (constant) lab momenta
+            # the lab momenta are constant
 
         elseif !momentum_langevin || DsT == 0.0
             kernel_set_to_fluid_velocity_cpu!(
@@ -577,11 +494,8 @@ function simulate_ensemble_bulk_cpu(
                 VelocityEvolutionn, m, N_particles, kstep, h, tk,radial_mode = radial_mode,
                 relativistic = relativistic, ygrid = bg2d.ygrid, VxField = bg2d.VxField, VyField = bg2d.VyField)
         elseif collision_mode == :rta
-            # Boltzmann RTA / BGK: re-draw from the local Jüttner with prob Δt/τn.
-            # τn here is the current relaxation time (tau_n_main3), not the OU drag.
-            # BGK relaxes every moment at 1/τ, so matching the OU's ℓ=1 decay rate — the
-            # diffusion-current sector the papers compare — requires τ_n = τ_drag·K₃/K₂.
-            # Passing the drag would relax the RTA K₃/K₂ (1.26-1.74×) too fast.
+            # RTA/BGK: re-draw from the local Jüttner with probability 1 − e^{−Δt/τ_n}. τ_n is the
+            # current time, so that the ℓ = 1 rate equals that of the OU process.
             kernel_rta_collision_cpu!(
                 TemperatureEvolutionn, xgrid, tgrid,
                 momenta, positions,
@@ -590,13 +504,13 @@ function simulate_ensemble_bulk_cpu(
                 dimensions = pdim, radial_mode = radial_mode,
                 proper_time_kicks = proper_time_kicks, Vfield = Vfield_scalar, ygrid = bg2d.ygrid, VxField = bg2d.VxField, VyField = bg2d.VyField)
 
-            # Boost updated momenta back to lab frame
+            # back to the lab frame
             kernel_boost_to_lab_frame_cpu!(
                 momenta, positions, xgrid, tgrid,
                 VelocityEvolutionn, m, N_particles, kstep, h, tk,radial_mode = radial_mode,
                 V2Evolution = V2Evolutionn, psi2 = psi2, relativistic = relativistic, ygrid = bg2d.ygrid, VxField = bg2d.VxField, VyField = bg2d.VyField)
         elseif ktab !== nothing
-            # 2'. κ_L(p, T) ≠ κ_T(p, T): its own kernel, so the constant-κ branch below is untouched
+            # 2'. κ_L(p, T) ≠ κ_T(p, T)
             kernel_compute_forces_kappa_cpu!(
                 TemperatureEvolutionn, xgrid, tgrid,
                 momenta, positions,
@@ -614,7 +528,7 @@ function simulate_ensemble_bulk_cpu(
                 V2Evolution = V2Evolutionn, psi2 = psi2, relativistic = relativistic, ygrid = bg2d.ygrid, VxField = bg2d.VxField, VyField = bg2d.VyField)
         else
 
-            # 2. Compute forces in rest frame
+            # 2. drag and noise in the rest frame
             kernel_compute_all_forces_cpu!(
                 TemperatureEvolutionn, xgrid, tgrid,
                 momenta, positions, p_mags, p_units,
@@ -630,19 +544,19 @@ function simulate_ensemble_bulk_cpu(
                 proper_time_kicks = proper_time_kicks,
                 Vfield = Vfield_scalar, ygrid = bg2d.ygrid, VxField = bg2d.VxField, VyField = bg2d.VyField)
 
-            # 3. Update momenta
+            # 3. momentum update
             kernel_update_momenta_LRF_cpu!(
                 momenta, deterministic_terms, stochastic_terms,
                 h, pdim, N_particles)
 
-            # 4. Boost updated momenta back to lab frame
+            # 4. back to the lab frame
             kernel_boost_to_lab_frame_cpu!(
                 momenta, positions, xgrid, tgrid,
                 VelocityEvolutionn, m, N_particles, kstep, h, tk,radial_mode = radial_mode,
                 V2Evolution = V2Evolutionn, psi2 = psi2, relativistic = relativistic, ygrid = bg2d.ygrid, VxField = bg2d.VxField, VyField = bg2d.VyField)
         end
-        # 5. Update positions
-       
+        # 5. positions
+
         kernel_update_positions_cpu!(
                     positions, momenta, m, h, N_particles,kstep,tk,
                     xgrid,tgrid, TemperatureEvolutionn,DsT;
@@ -654,9 +568,7 @@ function simulate_ensemble_bulk_cpu(
                     relativistic = relativistic, ygrid = bg2d.ygrid, VxField = bg2d.VxField, VyField = bg2d.VyField
                 )
 
-
-        # 5b. Spacetime rapidity: the third position row (see kernel_accumulate_eta_s_cpu!).
-        # The 1/τ is integrated exactly across [τ_a, τ_b]; the log is hoisted out of the loop.
+        # 5b. space-time rapidity (see kernel_accumulate_eta_s_cpu!)
         if track_eta_s
             τa_eta = tk + (kstep - 1) * h
             if τa_eta > 0
@@ -665,19 +577,16 @@ function simulate_ensemble_bulk_cpu(
             end
         end
 
-        # --- NaN / Inf check ---
+        # NaN / Inf check
         if any(!isfinite, momenta) || any(!isfinite, positions)
-            @error "Detected NaN or Inf at step=$step" 
+            @error "Detected NaN or Inf at step=$step"
             display("Warning: step $step — NaN/Inf detected in simulation state.")
             println("Non-finite in momenta? ", any(!isfinite, momenta))
             println("Non-finite in positions? ", any(!isfinite, positions))
-            #println("Non-finite values:")
-            #println("momenta = ", momenta)
-            #println("positions = ", positions)
             error("Breaking simulation due to NaN/Inf at step $step")
         end
 
-        # 6. Save snapshots
+        # 6. snapshots
         save_idx = grid === nothing ? (step % save_every == 0 ? div(step, save_every) + 1 : 0) :
                                       save_slot[step]
         if save_idx > 0
@@ -695,16 +604,11 @@ function simulate_ensemble_bulk_cpu(
 
     end
 
-    # 2026-09-02: say so if particles finished outside the tabulated radial axis, where T and v
-    # are frozen at their rim values. One pass over the final positions; nothing per step.
     _warn_escaped_particles(positions, xgrid)
 
-    # === Final Data Packaging ===
-    # The saved snapshots sit at t0 + k·save_every·Δt. When `steps` is not a multiple of `save_every`
-    # the trailing partial interval is never saved, and claiming `final_time` for the last snapshot
-    # stretches the whole axis (a 13 % error in an MSD slope was traced to exactly this, 2026-08-21).
-    # Bit-identical to the old `range(t0, final_time, ...)` whenever the old axis was right.
-    # Variable step: the snapshots sit exactly on the grid points after the steps in save_steps.
+    # --- output ---
+    # The snapshots sit at t0 + k·save_every·Δt, which ends before final_time when save_every does not
+    # divide the steps. With a variable step they sit on the grid points after save_steps.
     time_points = grid === nothing ?
         _snapshot_times(initial_time, final_time, Δt, steps, save_every, num_saves) :
         grid[vcat(1, save_steps .+ 1)]
@@ -730,24 +634,20 @@ function simulate_ensemble_bulk_cpu(
     initial_condition = "delta"
     )
 
-    # === Setup and Preallocation ===
     total_time = final_time - initial_time
     steps = floor(Int, total_time / Δt)
     save_every = round(Int, save_interval / Δt)
     num_saves = div(steps, save_every)
 
-
-    # Initial particle positions and momenta from Boltzmann distribution
     moment = sample_initial_particles_at_origin_no_position!(initial_condition,p0, dimensions, N_particles)
 
     momenta = copy(moment)
 
-    # History arrays for positions and momenta
     momenta_history = [zeros(N_particles) for _ in 1:num_saves + 1]
 
     momenta_history[1] .= sqrt.(sum(momenta .^ 2, dims=1))[:]
 
-    # Working buffers
+    # working buffers
     p_mags              = zeros(N_particles)
     p_units             = zeros(dimensions, N_particles)
     ηD_vals             = zeros(N_particles)
@@ -758,16 +658,14 @@ function simulate_ensemble_bulk_cpu(
     ξ                   = randn(dimensions, N_particles)
     random_directions   = randn(dimensions, N_particles)
 
-    # Normalize random directions
     norm_factors = sqrt.(sum(random_directions .^ 2, dims=1))
     random_directions ./= norm_factors
 
-
-    # === Langevin Time Evolution Loop ===
+    # --- time evolution ---
     @showprogress 10 "Running Langevin CPU simulation..." for step in 1:steps
-        randn!(ξ)          # in place; see the note in the field-driven method above
+        randn!(ξ)
 
-        # 2. Compute forces in rest frame
+        # drag and noise
         kernel_compute_all_forces_cpu!(
             T,
             momenta, p_mags, p_units,
@@ -776,12 +674,12 @@ function simulate_ensemble_bulk_cpu(
             Δt, m, random_directions,
             dimensions, N_particles, step, initial_time)
 
-        # 3. Update momenta
+        # momentum update
         kernel_update_momenta_LRF_cpu!(
             momenta, deterministic_terms, stochastic_terms,
             Δt, dimensions, N_particles)
 
-        # 6. Save snapshots
+        # snapshots
         if step % save_every == 0
             save_idx = div(step, save_every) + 1
             kernel_save_snapshot_cpu!(
@@ -791,7 +689,6 @@ function simulate_ensemble_bulk_cpu(
 
     end
 
-    # === Final Data Packaging ===
     time_points = _snapshot_times(initial_time, final_time, Δt, steps, save_every, num_saves)
 
     return time_points, momenta_history

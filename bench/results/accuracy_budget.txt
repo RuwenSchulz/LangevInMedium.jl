@@ -1,26 +1,7 @@
-# bench_accuracy.jl — run 2026-09-02 (Ryzen 9 9900X, RTX 5070, Julia 1.12.6), LangevInMedium 0.2.3.
-# ACCURACY, not speed: every number is a systematic error against a closed form or a quadrature,
-# so machine load cannot move it. Re-run with:
-#   julia --project=Julia Julia/LangevInMedium.jl/bench/bench_accuracy.jl
-# NOTE: the (A) rows share one seeded IC, so read them as a slope — see the note in the script.
-# Block (D) is POST-FIX: the RTA per-step probability is -expm1(-dt/tau_n) as of 0.2.3, and the
-# table carries the pre-fix numbers alongside so the removal of the Δt trend is visible.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+# Output of bench_accuracy.jl, 2026-09-02, LangevInMedium 0.2.3 (Ryzen 9 9900X, Julia 1.12.6).
+#   julia --project=. bench/bench_accuracy.jl
+# The rows in (A) share one seeded initial condition, so only their Δt-dependence is meaningful. Block
+# (D) lists the linearised collision probability Δt/τ_n next to the exact one for comparison.
 
 LangevInMedium — Δt accuracy budget   (2026-09-02 21:55, Julia 1.12.6)
 bath T = 0.3 GeV, m = 1.5 GeV, D_sT = 0.11634  ⇒  η_D = 2.6136 fm⁻¹, τ_drag = 0.3826 fm

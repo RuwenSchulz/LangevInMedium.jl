@@ -1,25 +1,24 @@
 #=
-   test_proper_time_kicks.jl — the "boost case" gate for the proper-time kick fix (2026-08-25).
+   test_proper_time_kicks.jl: the proper-time kick in a uniformly flowing medium.
 
-   A uniformly flowing medium in equilibrium must carry zero Landau diffusion current for any
-   LRF-isotropic f.  The undilated lab-Δt kick violates this: its stationary state is
-   f_J/(γ(1+v v_r)), measured 2026-08-04 as ν^r/n = −0.071 at u^r = 0.5, T = 300 MeV, charm
-   (AttractorMomentum FIGURE_REGISTRY "boost case"; quadrature −0.075).  With
-   `proper_time_kicks = true` the same configuration must give ν^r/n ≈ 0.
+   A uniformly flowing medium in equilibrium carries zero Landau diffusion current for any LRF-isotropic f.
+   The kick over the lab step Δt violates this: its stationary state is f_J/(γ(1+v v_r)), with ν^r/n = −0.075
+   by quadrature at u^r = 0.5, T = 300 MeV, charm. With `proper_time_kicks = true` the same setup gives
+   ν^r/n ≈ 0.
 
-   Gates:  P1  flag off reproduces the recorded artifact (−0.075 ± 20%)
-           P2  flag ON kills it (|ν^r/n| < 0.012)
-           P3  the LRF momentum variance is T to 3% in both modes (the fix must not touch widths)
+   Gates:  P1  flag off gives the artifact (−0.075 ± 20 %)
+           P2  flag on removes it (|ν^r/n| < 0.012)
+           P3  the LRF momentum width agrees to 3 % in both modes
+           P4, P5  as P1, P2 with three momentum rows and the Bjorken redshift
 
-   Run: julia --project=Julia Julia/LangevInMedium.jl/test/test_proper_time_kicks.jl
+   Run: julia --project=. test/test_proper_time_kicks.jl
 =#
 
-import Pkg; Pkg.activate(normpath(joinpath(@__DIR__, "..", "..")); io = devnull)
 using LangevInMedium, Random, Statistics, Printf
 
 const M = 1.5; const T0 = 0.300; const UR = 0.5
 const V = UR / sqrt(1 + UR^2); const γV = sqrt(1 + UR^2)
-const DST = 0.01                       # drag time ≈ 0.03 fm/c ⇒ fully stationary long before t_f
+const DST = 0.01                       # drag time ≈ 0.03 fm/c, so stationary long before t_f
 const N = 400_000
 
 function sample_lrf_juttner(rng, N)    # 2-D Jüttner, rejection in |k|
@@ -37,7 +36,7 @@ end
 
 function run_case(; proper::Bool, pdim::Int = 2)
     rng = MersenneTwister(20260825)
-    # bjorken_redshift (pdim=3, the portrait-recipe configuration) needs initial_time > 0
+    # bjorken_redshift (pdim = 3) needs initial_time > 0
     t0 = pdim == 3 ? 0.4 : 0.0
     xgrid = collect(0.0:0.5:30.0); tgrid = collect(t0:0.1:(t0 + 2.0))
     Tf = fill(T0, length(xgrid), length(tgrid)); Vf = fill(V, length(xgrid), length(tgrid))
@@ -56,7 +55,7 @@ function run_case(; proper::Bool, pdim::Int = 2)
         momentum_dimensions = pdim == 3 ? 3 : 0, bjorken_redshift = (pdim == 3),
         x_init = x, p_init = p, proper_time_kicks = proper)
     pm = moms[end]; xm = poss[end]
-    # the production estimator on one global bin: Jτ ∝ Σ1, J^r ∝ Σ (p·r̂)/E_lab
+    # estimator on one global bin: Jτ ∝ Σ1, J^r ∝ Σ (p·r̂)/E_lab
     s_v = 0.0; nn = 0
     for i in 1:N
         r = sqrt(xm[1, i]^2 + xm[2, i]^2); r < 1e-9 && continue
@@ -69,11 +68,11 @@ function run_case(; proper::Bool, pdim::Int = 2)
         nn += 1
     end
     vbar = s_v / nn
-    # exact landau_project! algebra: n = u^τ⟨1⟩ − u^r⟨v⟩ ; ν^r = ⟨v⟩ − n·u^r
+    # Landau projection: n = u^τ⟨1⟩ − u^r⟨v⟩, ν^r = ⟨v⟩ − n·u^r
     ur = γV * V
     nL2 = γV - ur * vbar
     νr = vbar - nL2 * ur
-    # LRF width: deboost each momentum with the fluid boost and measure the radial variance
+    # LRF width: boost each momentum to the fluid frame and take the variance
     s2 = 0.0
     for i in 1:N
         r = sqrt(xm[1, i]^2 + xm[2, i]^2); r < 1e-9 && continue
@@ -92,17 +91,17 @@ function main()
     on  = run_case(proper = true)
     ok = true
     g(nm, c, det) = (println("  ", nm, "  ", c ? "PASS" : "FAIL", "  ", det); ok &= c)
-    g("P1 lab-Δt kick reproduces the artifact", abs(off.w - (-0.075)) < 0.015,
-      @sprintf("ν^r/n = %+.4f (recorded −0.071, quadrature −0.075)", off.w))
-    g("P2 proper-time kick kills it", abs(on.w) < 0.012, @sprintf("ν^r/n = %+.4f", on.w))
-    g("P3 widths untouched", abs(off.Teff / on.Teff - 1) < 0.03,
+    g("P1 lab-Δt kick gives the artifact", abs(off.w - (-0.075)) < 0.015,
+      @sprintf("ν^r/n = %+.4f (quadrature −0.075)", off.w))
+    g("P2 proper-time kick removes it", abs(on.w) < 0.012, @sprintf("ν^r/n = %+.4f", on.w))
+    g("P3 widths unchanged", abs(off.Teff / on.Teff - 1) < 0.03,
       @sprintf("⟨k²⟩/2M: off %.4f  on %.4f", off.Teff, on.Teff))
-    # the portrait-recipe configuration: momentum_dimensions = 3 + Bjorken redshift
+    # three momentum rows and the Bjorken redshift
     off3 = run_case(proper = false, pdim = 3)
     on3  = run_case(proper = true,  pdim = 3)
-    g("P4 pdim=3+redshift reproduces the artifact OFF", off3.w < -0.05,
+    g("P4 pdim=3 + redshift, flag off", off3.w < -0.05,
       @sprintf("ν^r/n = %+.4f", off3.w))
-    g("P5 pdim=3+redshift killed ON", abs(on3.w) < 0.012, @sprintf("ν^r/n = %+.4f", on3.w))
+    g("P5 pdim=3 + redshift, flag on", abs(on3.w) < 0.012, @sprintf("ν^r/n = %+.4f", on3.w))
     println(ok ? "ALL GATES PASS" : "GATE FAILURE")
     exit(ok ? 0 : 1)
 end

@@ -1,33 +1,17 @@
-# ==============================================================================================
-# test_relativistic_switch.jl — the `relativistic` switch must actually switch.
+# test_relativistic_switch.jl: the `relativistic` switch.
 #
-# Why this test exists. The flag was, for a long time, parsed by the drivers, written into the
-# output metadata, and never handed to the solver. Every run used the engine default while the
-# sidecar recorded whatever had been asked for. It was found only because two runs differing in
-# nothing but that option came out bit-identical — which is exactly what this file asserts must
-# never happen again.
+#   (1) The two settings give different results with the same seed.
+#   (2) relativistic = true relaxes to the Jüttner and relativistic = false to the Maxwell distribution.
+#   (3) Streaming switches as well, since dx/dt = p/E and dx/dt = p/m are different velocities.
 #
-# The three assertions are, in order of how easily each would be lost:
-#   (1) switching changes the answer.  Same seed, same everything else: the two settings must give
-#       different trajectories. This is the plumbing test, and it is the one that failed.
-#   (2) the equilibria are the right ones.  relativistic=true must relax to a Jüttner and
-#       relativistic=false to a Maxwell. A flag that is plumbed but wired to the wrong branch
-#       passes (1) and fails this.
-#   (3) streaming switches too.  A run with a spatial extent must show a different spatial spread,
-#       because dx/dt = p/E and dx/dt = p/m are different velocities. Switching only the drag was
-#       the state of the code before this test: it passes (1) and (2) and fails this.
-#
-#   julia --project=Julia Julia/LangevInMedium.jl/test/test_relativistic_switch.jl
-# ==============================================================================================
+#   julia --project=. test/test_relativistic_switch.jl
 using Test, Random, Statistics, LangevInMedium
 const K = LangevInMedium.KernelsCPU
 
-# The test calls the real kernel. Reimplementing the branches here would make it pass even if the
-# shipped kernel lost its switch, which is precisely the failure mode being guarded against.
+# The streaming is the package kernel. The drag step is written out here.
 
 """
-Minimal homogeneous box: N particles, constant T, no flow, evolved with the CPU kernels only.
-Returns (momenta, positions).
+Homogeneous box: N particles at constant T without flow. Returns (momenta, positions).
 """
 function box_run(; relativistic::Bool, N = 20_000, M = 1.5, T = 0.3, DsT = 0.5,
                    dt = 2e-3, nsteps = 4000, seed = 20260806, d = 2)
@@ -51,7 +35,7 @@ function box_run(; relativistic::Bool, N = 20_000, M = 1.5, T = 0.3, DsT = 0.5,
                 p[dd, i] = a * p[dd, i] + s * randn(rng)
             end
         end
-        # (3) streaming: the shipped kernel, not a copy of it.
+        # (3) streaming with the package kernel
         K.kernel_update_positions_cpu!(x, p, M, dt, N, 0, 0.0,
             xgrid, tgrid, Tfield, DsT;
             dimensions = d, radial_mode = false, position_diffusion = false,
@@ -60,7 +44,7 @@ function box_run(; relativistic::Bool, N = 20_000, M = 1.5, T = 0.3, DsT = 0.5,
     (p, x)
 end
 
-"""<p^2> of the d=2 Jüttner and Maxwell at (M,T) — the two equilibria the switch selects."""
+"""<p^2> of the d=2 Jüttner and Maxwell distributions at (M,T)."""
 juttner_p2(M, T) = 2T * (M^2 + 3M * T + 3T^2) / (M + T)
 maxwell_p2(M, T) = 2 * M * T
 
@@ -69,20 +53,20 @@ maxwell_p2(M, T) = 2 * M * T
     pr, xr = box_run(relativistic = true)
     pn, xn = box_run(relativistic = false)
 
-    # (1) the plumbing: the two settings must not agree
+    # (1) the two settings differ
     @test !isapprox(mean(sum(pr .^ 2, dims = 1)), mean(sum(pn .^ 2, dims = 1)); rtol = 1e-6)
 
-    # (2) each relaxes to its own equilibrium, to a few per cent
+    # (2) each relaxes to its own equilibrium
     p2r = mean(sum(pr .^ 2, dims = 1))
     p2n = mean(sum(pn .^ 2, dims = 1))
     @test isapprox(p2r, juttner_p2(M, T); rtol = 0.04)
     @test isapprox(p2n, maxwell_p2(M, T); rtol = 0.04)
-    # and they are genuinely different targets: the Juttner is ~40% wider at this z
+    # the two targets differ
     @test juttner_p2(M, T) / maxwell_p2(M, T) > 1.2
 
-    # (3) streaming switches too: p/E and p/M give different spatial spreads
+    # (3) p/E and p/M give different spatial spreads
     @test !isapprox(mean(sum(xr .^ 2, dims = 1)), mean(sum(xn .^ 2, dims = 1)); rtol = 1e-3)
-    # the non-relativistic run streams faster (p/M > p/E), so it spreads further
+    # the non-relativistic run streams faster (p/M > p/E)
     @test mean(sum(xn .^ 2, dims = 1)) > mean(sum(xr .^ 2, dims = 1))
 
     println("  <p*2>  relativistic = ", round(p2r, digits = 4),

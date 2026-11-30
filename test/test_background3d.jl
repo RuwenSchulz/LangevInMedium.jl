@@ -1,50 +1,29 @@
-# =================================================================================================
-# test/test_background3d.jl — the (x, y, tau) background lookup.
+# test_background3d.jl: the (x, y, τ) background lookup.
 #
-# Step 1 of giving the transport a background that is a genuine function of the transverse plane
-# rather than of the radius. Everything published here runs on `T(r, tau)`, `v_r(r, tau)` with an
-# optional ad-hoc m = 2 modulation of |v| along r-hat, which cannot represent flow that is not
-# radial and cannot represent an odd harmonic at all.
+#   1. Trilinear interpolation is exact for a trilinear function, so any error is in the cell location or
+#      the weights.
+#   2. On a field without y dependence the lookup returns `interpolate_2d_cpu` up to a few ulps. The two
+#      are not bit-identical, because c·(1 − yd) + c·yd re-rounds.
+#   3. Outside the table the value is the edge value. Extrapolation would give T < 0 and |v| > 1.
+#   4. A length-1 axis returns its node value.
 #
-# This file pins the interpolator BEFORE any kernel uses it, because every later claim about a 2-D
-# background rests on it:
-#
-#   1. Exactness. Trilinear interpolation is exact for a trilinear function. Anything else is a
-#      bug in the cell location or the weights, and a smooth-field test would hide it behind the
-#      interpolation error.
-#   2. Reduction. On a field with NO y dependence the 3-D lookup must return `interpolate_2d_cpu`
-#      to within a rounding. This is the check that matters: it is what lets a 2-D background be
-#      validated against the shipped radial path later, and it holds only because the two routines
-#      share their clamping and cell-location conventions verbatim.
-#      Not bit-identical, though this test first asserted that it would be. `c*(1-yd) + c*yd` re-rounds even
-#      when the two y-nodes carry the same value, so a few ulp is the strongest claim the
-#      arithmetic supports. Asserting bit-equality here would be asserting something false.
-#   3. Clamping. Outside the table the value is the edge value, never an extrapolation --
-#      `interpolate_2d_cpu`'s docstring records that extrapolating produced T < 0 and |v| > 1 once
-#      particles left the grid.
-#   4. Degenerate axes. A length-1 axis must contribute its node value, not a division by zero.
-#
-# Run: julia --project=Julia Julia/LangevInMedium.jl/test/test_background3d.jl
-# =================================================================================================
+#   julia --project=. test/test_background3d.jl
 
 using Test, Printf, Random
 
-# `using` the package, not the source, so every gate in this directory runs in one
-# environment (the same one the corpus and the parity gate use).
 using LangevInMedium
-# KernelsCPU is included by the package but not `using`-ed into its namespace, so the
-# interpolators are reached through the submodule directly.
+# KernelsCPU is not brought into the package namespace, so it is reached through the submodule.
 using LangevInMedium.KernelsCPU: interpolate_2d_cpu, interpolate_3d_cpu
 
 @testset "3-D background lookup" begin
 
-    # --- non-uniform axes on purpose: a uniform grid hides an index-vs-position bug ---
+    # non-uniform axes, since a uniform grid hides an index-versus-position bug
     xs = [0.0, 0.7, 1.9, 3.0, 5.5]
     ys = [-2.0, -0.5, 0.25, 1.0, 4.0]
     ts = [0.4, 0.9, 2.1, 3.0]
 
     @testset "exact on a trilinear function" begin
-        # f is trilinear, so interpolation must be exact, not merely close.
+        # f is trilinear, so the interpolation is exact up to rounding
         f(x, y, t) = 1.3 + 0.7x - 0.4y + 0.9t + 0.11x*y - 0.23x*t + 0.31y*t + 0.017x*y*t
         V = [f(x, y, t) for x in xs, y in ys, t in ts]
         rng = MersenneTwister(20260903); worst = 0.0
@@ -59,9 +38,8 @@ using LangevInMedium.KernelsCPU: interpolate_2d_cpu, interpolate_3d_cpu
     end
 
     @testset "reduces to interpolate_2d_cpu when the field has no y dependence" begin
-        # The decisive one: a 2-D background embedded in the 3-D table must be read
-        # identically, bit for bit, or nothing downstream can be compared to the
-        # shipped radial path.
+        # A table without y dependence must be read like the 2-D table, or a 2-D background cannot be
+        # compared with the radial path.
         g(x, t) = 0.42 + 0.9x - 0.6t + 0.27x*t
         V2 = [g(x, t) for x in xs, t in ts]
         V3 = [g(x, t) for x in xs, _ in ys, t in ts]
@@ -74,9 +52,7 @@ using LangevInMedium.KernelsCPU: interpolate_2d_cpu, interpolate_3d_cpu
             a = interpolate_3d_cpu(xs, ys, ts, V3, xi, yi, ti)
             b = interpolate_2d_cpu(xs, ts, V2, xi, ti)
             worst = max(worst, abs(a - b)); ntot += 1; a === b && (nbit += 1)
-            # Pitfall: not eps(|b|). This field crosses zero, and normalising by the eps of a
-            # near-zero local value reports 1024 "ulp" for a 1.8e-15 absolute difference.
-            # The meaningful scale is the field's, not the sample's.
+            # In ulps of the field scale. The field crosses zero, so the eps of the local value means little.
             worstulp = max(worstulp, abs(a - b)/eps(scale))
         end
         @printf("  max |3-D - 2-D| on a y-independent field: %.3e = %.1f ulp of the field scale;  bit-identical on %d/%d\n",
@@ -87,7 +63,7 @@ using LangevInMedium.KernelsCPU: interpolate_2d_cpu, interpolate_3d_cpu
     @testset "clamps outside the table, never extrapolates" begin
         f(x, y, t) = 2.0 + x + 2y + 3t
         V = [f(x, y, t) for x in xs, y in ys, t in ts]
-        # far outside on every axis and in both directions
+        # far outside on every axis, in both directions
         for (xi, yi, ti, xe, ye, te) in (
                 (-99.0, -99.0, -99.0, xs[1],   ys[1],   ts[1]),
                 (+99.0, +99.0, +99.0, xs[end], ys[end], ts[end]),
@@ -106,8 +82,7 @@ using LangevInMedium.KernelsCPU: interpolate_2d_cpu, interpolate_3d_cpu
     end
 
     @testset "degenerate axes contribute their node value" begin
-        # A single-slice axis is how a t-independent or y-independent background
-        # would naturally be handed in; it must not divide by zero.
+        # A single-slice axis is how a background without t or y dependence is handed in.
         V = reshape([1.0, 2.0, 3.0, 4.0], 2, 2, 1)
         for ti in (-5.0, 0.0, 5.0)
             @test interpolate_3d_cpu([0.0,1.0], [0.0,1.0], [7.0], V, 0.5, 0.5, ti) ≈ 2.5

@@ -1,44 +1,30 @@
 #=
-   test_rta_proper_time.jl — the rate gate for proper-time kicks in the BGK / RTA collision.
-   Written 2026-08-29; rewritten 2026-08-30 after the estimator, not the operator, turned out to be
-   what the first version was measuring.  See "THE RETIRED ANOMALY" at the bottom.
+   test_rta_proper_time.jl: the rate of the BGK/RTA collision with proper-time kicks.
 
-   Why this is not the OU gate (test_proper_time_kicks.jl).  That gate measures a stationary-state
-   artifact: the undilated OU kick relaxes to f_J/(γ(1+v v_r)) and so carries a spurious Landau
-   current.  BGK has no such artifact — every collision re-draws an isotropic LRF Jüttner, and on a
-   uniform flow the LRF momentum is frozen between collisions, so the stationary state is the exact
-   Jüttner either way.  What the dilation changes in BGK is the rate, which is the whole point of the
-   operator: τ_n is a comoving relaxation time, so the elapsed time that divides it must be comoving.
+   On a uniform flow the BGK stationary state is the Jüttner with or without the dilation, because every
+   collision re-draws an isotropic LRF Jüttner. The dilation changes the rate: τ_n is a comoving time, so the
+   elapsed time that divides it must be comoving too.
 
-   The observable, and why it is a fixed axis.  Seed a common momentum offset k0 along the lab x
-   axis on top of a Jüttner and watch ⟨p_x⟩.  A pure BGK step keeps a particle's momentum with
-   probability (1−P) and re-draws it isotropically with probability P, and an isotropic draw has
-   ⟨p_x⟩ = 0 whatever the flow does, by azimuthal symmetry of the annulus.  So
+   Observable. Add a momentum offset k0 along the lab x axis to a Jüttner and follow ⟨p_x⟩. A step keeps a
+   particle's momentum with probability 1 − P and re-draws it isotropically with probability P, and an
+   isotropic draw on the annulus has ⟨p_x⟩ = 0 by symmetry. Hence
 
-        ⟨p_x⟩(t) / ⟨p_x⟩(0)  =  (1 − P)^n      exactly,   P = Δt·dil/τ_n,  n = t/Δt
+        ⟨p_x⟩(t) / ⟨p_x⟩(0)  =  (1 − P)^n ,   P ≈ Δt·dil/τ_n ,  n = t/Δt
 
-   and P2 below checks that the estimator is clean rather than assuming it: a collisionless control
-   must leave ⟨p_x⟩ flat.  It does, to 1e-5.
+   P2 checks that a collisionless control leaves ⟨p_x⟩ flat. The radial projection ⟨k*_r⟩ must not be used as
+   the estimator; the note printed at the end says why.
 
-   Do not project on the radial direction.  ⟨k*_r⟩ taken against each particle's current r̂ has an
-   additive floor: free streaming converts the annulus's finite extent into radial momentum
-   anisotropy, so the collided population — re-isotropized and then streaming again — keeps
-   regenerating a positive ⟨k*_r⟩ that the decaying signal falls into.  That is what the first
-   version of this gate measured. See the bottom.
+   Gates:  P1  v = 0: the flag has no effect (bit-identical ensembles, same seed)
+           P2  the collisionless control leaves ⟨p_x⟩ flat
+           P3  flag off: ⟨p_x⟩ decays as (1 − Δt/τ_n)^n
+           P4  flag on, heavy limit: the rate is 1/γ of that
+           P5  the equilibrium LRF width does not depend on the flag
 
-   Gates:  P1  v = 0 ⇒ the flag is exactly inert (bit-identical ensembles, same seed).
-               `dil` is the literal 1.0 there and `Δt*1.0/τn == Δt/τn` in floating point.
-           P2  the estimator is clean: a collisionless control leaves ⟨p_x⟩ flat.
-           P3  flag off ⇒ ⟨p_x⟩ decays as (1 − Δt/τ_n)^n. The operator is correct.
-           P4  flag ON, heavy limit ⇒ the effective rate is 1/γ of it. The dilation is correct.
-           P5  the equilibrium LRF width is unchanged by the flag (a rate fix must not move widths).
-
-   Run: julia --project=Julia Julia/LangevInMedium.jl/test/test_rta_proper_time.jl
+   Run: julia --project=. test/test_rta_proper_time.jl
 =#
 
-import Pkg; Pkg.activate(normpath(joinpath(@__DIR__, "..", "..")); io = devnull)
 using LangevInMedium, Random, Statistics, Printf
-using SpecialFunctions: besselk
+using Bessels: besselk
 
 const M  = 1.5
 const UR = 0.5
@@ -48,12 +34,11 @@ const N  = 200_000
 const DT = 0.002
 const TF = 0.30
 
-# The heavy bath: T ≪ M ⇒ k*/E* → 0 ⇒ dil → 1/γ independent of momentum, which is what makes P4's
-# prediction a closed form rather than a quadrature. DsT is then chosen to put τ_n back at the same
-# ≈0.25 fm (τ_n ∝ DsT·M/T²), because the gate is about the dilation and the rate it divides is free.
+# Heavy bath: T ≪ M, so k*/E* → 0 and dil → 1/γ independent of momentum, which makes the P4 prediction a closed
+# form. DsT is chosen to put τ_n at ≈ 0.25 fm.
 const T_HEAVY   = 0.010
 const DST_HEAVY = 8.4e-5
-# The production-scale bath, for P5's widths.
+# bath for the widths in P5
 const T0  = 0.300
 const DST = 0.05
 
@@ -65,8 +50,8 @@ taun(T, dst) = (dst / T) * (M / T) * besselk(3, M / T) / besselk(2, M / T) * 0.1
 Evolve a BGK ensemble on a uniform bath with uniform radial flow `v` and return the decay of the
 fixed-axis mean ⟨p_x⟩, its statistical error, and the LRF width ⟨k*²⟩/2M.
 
-`p_init` is an LRF momentum by the engine's contract (`simulate_cpu.jl` completes p_z there and
-then calls `kernel_boost_to_lab_frame_cpu!` BEFORE writing snapshot 1). Do not pre-boost it.
+`p_init` is a rest-frame momentum. The engine completes p_z and applies the lab boost before it writes
+snapshot 1.
 """
 function run_case(; v, dst, T, k0, tf = TF, proper::Bool, n::Int = N)
     rng = MersenneTwister(20260830)
@@ -84,7 +69,7 @@ function run_case(; v, dst, T, k0, tf = TF, proper::Bool, n::Int = N)
             rand(rng) * fmax < k * exp(-(sqrt(k^2 + M^2) - M) / T) && break
         end
         φ = 2π * rand(rng)
-        p[1, i] = k * cos(φ) + k0                              # the offset is on the fixed x axis
+        p[1, i] = k * cos(φ) + k0                              # offset along the fixed x axis
         p[2, i] = k * sin(φ)
     end
     Random.seed!(2718)
@@ -121,57 +106,44 @@ function main()
     ok = Ref(true)                 # Ref: `ok = false` inside a loop would make a new local
     g(nm, c, det) = (println("  ", c ? "PASS" : "FAIL", "  ", rpad(nm, 44), det); ok[] &= c)
 
-    # P1 — v = 0: the flag must be exactly inert
+    # P1: v = 0, the flag has no effect
     z_off = run_case(v = 0.0, dst = DST, T = T0, k0 = 0.30, tf = 0.05, proper = false, n = 20_000)
     z_on  = run_case(v = 0.0, dst = DST, T = T0, k0 = 0.30, tf = 0.05, proper = true,  n = 20_000)
-    g("P1 v=0 ⇒ flag exactly inert", z_off.mom == z_on.mom,
+    g("P1 v=0: the flag has no effect", z_off.mom == z_on.mom,
       "ensembles bit-identical: $(z_off.mom == z_on.mom)")
 
-    # P2 — the estimator itself: collisionless (τ_n ≫ TF) must leave ⟨p_x⟩ flat
+    # P2: the collisionless control (τ_n ≫ TF) leaves ⟨p_x⟩ flat
     ctl = run_case(v = V, dst = 50.0, T = T_HEAVY, k0 = 0.30, proper = false)
-    g("P2 estimator clean (collisionless control)", abs(ctl.d - 1) < 0.005,
-      @sprintf("⟨p_x⟩ decay %.5f ± %.5f — no additive floor", ctl.d, ctl.err))
+    g("P2 collisionless control", abs(ctl.d - 1) < 0.005,
+      @sprintf("⟨p_x⟩ decay %.5f ± %.5f", ctl.d, ctl.err))
 
-    # P3 — the operator: flag off, the decay is the plain Bernoulli survival
+    # P3: flag off, the decay is the plain survival probability
     off = run_case(v = V, dst = DST_HEAVY, T = T_HEAVY, k0 = 0.30, proper = false)
     p_off = (1 - P_h)^n
-    g("P3 OFF = (1−Δt/τ_n)^n  [the operator]", abs(off.d / p_off - 1) < 0.02,
+    g("P3 flag off: (1−Δt/τ_n)^n", abs(off.d / p_off - 1) < 0.02,
       @sprintf("measured %.5f ± %.5f   predicted %.5f   ratio %.4f", off.d, off.err, p_off, off.d/p_off))
 
-    # P4 — the dilation: heavy limit ⇒ dil → 1/γ uniformly ⇒ the rate is exactly 1/γ of it
+    # P4: heavy limit, dil → 1/γ, so the rate is 1/γ of it
     on = run_case(v = V, dst = DST_HEAVY, T = T_HEAVY, k0 = 0.30, proper = true)
     p_on = (1 - P_h / γV)^n
     ratio = log(on.d) / log(off.d)
-    g("P4 ON  = (1−Δt/(γτ_n))^n  [the dilation]", abs(ratio * γV - 1) < 0.01,
+    g("P4 flag on: (1−Δt/(γτ_n))^n", abs(ratio * γV - 1) < 0.01,
       @sprintf("rate ratio %.4f vs 1/γ %.4f (%+.2f%%);  decay %.5f vs predicted %.5f",
                ratio, 1/γV, 100*(ratio*γV - 1), on.d, p_on))
 
-    # P5 — equilibrium widths, seeded AT equilibrium so no transient contaminates them
+    # P5: equilibrium widths, started in equilibrium
     e_off = run_case(v = V, dst = DST, T = T0, k0 = 0.0, proper = false)
     e_on  = run_case(v = V, dst = DST, T = T0, k0 = 0.0, proper = true)
-    g("P5 equilibrium widths untouched", abs(e_off.width / e_on.width - 1) < 0.02,
+    g("P5 equilibrium widths unchanged", abs(e_off.width / e_on.width - 1) < 0.02,
       @sprintf("⟨k²⟩/2M: off %.4f  on %.4f  (T = %.3f)", e_off.width, e_on.width, T0))
 
     println("""
-── THE RETIRED ANOMALY (2026-08-29 → resolved 2026-08-30) ────────────────────────────────────────
-The first version of this gate projected on the current r̂ and reported that a BGK ensemble's ℓ=1
-mode decays 12-18% slower than its own nominal 1/τ_n — flow-independently (rate·τ_n = 0.864 / 0.867 /
-0.868 / 0.868 at u^r = 0 / 0.25 / 0.5 / 0.8) and not vanishing as Δt → 0 (1.18 / 1.11 / 1.13 at
-Δt = 2e-3 / 1e-3 / 5e-4). It was the estimator, and all three features are explained by that:
-  · flow-independent, because it is geometry, not the boost — it is there at u^r = 0, where nothing
-    is boosted at all and only the projection depends on r̂;
-  · Δt-independent, because it is not a discretisation error;
-  · not removable by a control, because it is additive, not multiplicative. Measured: a collisionless
-    control on the radial estimator grows ⟨k*_r⟩ by 7.2% out of nothing, and dividing by it leaves a
-    residual that grows with the collision rate (1.05 at P = 0.0078, 1.64 at P = 0.0195) — the
-    signature of a floor the decaying signal falls into, not of a biased rate.
-The mechanism: free streaming converts the annulus's finite spatial extent into radial momentum
-anisotropy, and the collided population — re-isotropized, then streaming again — keeps regenerating
-it. On the fixed x axis, protected by the annulus's azimuthal symmetry, the control is flat to 1e-5
-and the survival matches (1−Δt/τ_n)^n across a factor 5 in P and 2 in n. The operator was never
-wrong. Convergence of P4 as the perturbation is taken into the heavy limit (v·k0/E* → 0):
-    k0 = 2.00 (0.358) → −1.79% | 0.60 (0.166) → −0.68% | 0.30 (0.088) → −0.04%
-─────────────────────────────────────────────────────────────────────────────────────────────────""")
+THE RETIRED ANOMALY
+The mean radial momentum ⟨k*_r⟩, taken along each particle's current r̂, is not a rate estimator. Free streaming
+turns the finite extent of the annulus into a radial momentum anisotropy, so the collided population keeps
+regenerating a positive ⟨k*_r⟩ and the signal decays into an additive floor. The apparent rate is then 12–18 %
+below 1/τ_n, independent of the flow and of Δt. The mean along the fixed x axis has no such floor, by the
+azimuthal symmetry of the annulus.""")
     println(ok[] ? "ALL GATES PASS" : "GATE FAILURE")
     exit(ok[] ? 0 : 1)
 end

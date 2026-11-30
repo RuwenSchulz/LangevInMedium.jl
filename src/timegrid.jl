@@ -1,10 +1,8 @@
 module TimeGrid
 
-# The variable time step (added 2026-10-12). The engine's kernels see time only through
-# `t0 + step·Δt` (and the Bjorken/η_s kernels through `t0 + (step−1)·Δt`), so a step of length
-# h_k from t_{k−1} is the call `(step = 1, t0 = t_{k−1}, Δt = h_k)` with no kernel touched. The
-# drivers therefore need only a vector of step boundaries; this module builds one from the
-# background and checks one that a caller hands in.
+# The variable time step. The kernels read time only as `t0 + step·Δt` or `t0 + (step−1)·Δt`, so a step of
+# length h_k from t_{k−1} is the call (step = 1, t0 = t_{k−1}, Δt = h_k). The drivers need a vector of step
+# boundaries. This module builds one from the background and checks one passed in by the caller.
 
 using ..Transport: tau_drag, effective_DsT
 
@@ -13,8 +11,7 @@ export adaptive_time_grid, check_time_grid
 """
     _drag_rate(T, m, DsT; prescription...) -> η_D [fm⁻¹]
 
-The Einstein drag rate the force kernel builds, `1/tau_drag(T)`, with the same `D_sT(T)`
-prescription; 0 where `tau_drag` is 0 (T ≤ 0: no drag, nothing to resolve).
+The drag rate `1/tau_drag(T)` with the same `D_sT(T)` prescription as the force kernel, and 0 for T ≤ 0.
 """
 @inline function _drag_rate(T, m, DsT; kw...)
     τ = tau_drag(T, m, effective_DsT(T, DsT; kw...))
@@ -27,39 +24,34 @@ end
                        drag_active = true, DsT_linear, DsT_slope, DsT_offset, Tfo, DsT_quad, DsT_Tref)
         -> (grid, save_steps)
 
-Step boundaries `grid` (t_0 = `initial_time` < t_1 < … < t_n = `final_time`) for one ensemble,
-and the step numbers after which a snapshot is taken. The step is global (every particle takes
-the same h_k) and depends only on the background and the transport parameters, never on the
-particle state, so the grid is the same on the CPU and the GPU and for every seed.
+Step boundaries `grid` (t_0 = `initial_time` < t_1 < … < t_n = `final_time`) and the step numbers after
+which a snapshot is taken. The step is the same for every particle and depends only on the background
+and the transport parameters, so the grid is the same on the CPU and the GPU and for every seed.
 
-`T_field` is the temperature table with time as its last axis (`T[r, τ]` or `T[x, y, τ]`) on
-`tgrid`. For each table interval the builder records the hottest drag rate `η_max = max η_D(T)` and
-the fastest change `η̇_max = max |∂_τ η_D|` over all cells, and takes at time t
+`T_field` is the temperature table with time as its last axis (`T[r, τ]` or `T[x, y, τ]`) on `tgrid`. For
+each table interval the builder takes the hottest drag rate `η_max = max η_D(T)` and the fastest change
+`η̇_max = max |∂_τ η_D|` over all cells. At time t the step is
 
-    h = min( drag_tol / η_max,  bg_tol · η_max / η̇_max,  dt_max ),   clamped below at dt_min,
+    h = min( drag_tol / η_max,  bg_tol · η_max / η̇_max,  dt_max ),   at least dt_min,
 
-with the maxima over every table interval that the step [t, t + h] touches.
+with the maxima over every table interval that [t, t + h] touches.
 
-- `drag_tol` bounds `η_D·h` in the hottest cell. The exact-OU step freezes E (hence `η_eff = η_D M/E`)
-  over the step; `bench/bench_accuracy.jl` measured the resulting stationary-⟨p²⟩ bias as
-  ≈ 12 %·(η_D Δt)^0.94 (3 momentum rows) and ≈ 53 %·(η_D Δt)^1.56 (2 rows), i.e. ≈ 0.16 % at the
-  default 0.01. A fixed Δt = 10⁻³ fm has η_D Δt ≈ 0.007 at T = 0.5 GeV (m = 1.5, D_sT = 0.116), so the
-  default is close to production accuracy where the medium is hottest and lets the step grow as
-  it cools.
-- `bg_tol` bounds the change of the drag rate per step, relative to the hottest rate:
-  `h·η̇_max ≤ bg_tol·η_max`. The kernels read the background at the END of the step; on a Bjorken
-  centre (η_D ∝ T² ∝ τ^{−2/3}) this is `h ≤ 1.5·bg_tol·τ`. Cold cells cannot trigger it.
-- `drag_active = false` (free streaming, the comoving limit) drops both rules: free streaming and
-  the Bjorken redshift are exact at any step, and only `dt_max` applies.
+- `drag_tol` bounds `η_D·h` in the hottest cell. The OU step holds E fixed over the step, which gives a
+  bias on the stationary ⟨p²⟩ of ≈ 12 %·(η_D Δt)^0.94 with 3 momentum rows and ≈ 53 %·(η_D Δt)^1.56 with
+  2 (`bench/bench_accuracy.jl`), ≈ 0.16 % at the default 0.01. A fixed Δt = 10⁻³ fm has η_D Δt ≈ 0.007
+  at T = 0.5 GeV (m = 1.5, D_sT = 0.116).
+- `bg_tol` bounds the change of the drag rate per step relative to the hottest rate,
+  `h·η̇_max ≤ bg_tol·η_max`. The kernels read the background at the end of the step. On a Bjorken centre
+  (η_D ∝ T² ∝ τ^{−2/3}) this is `h ≤ 1.5·bg_tol·τ`.
+- `drag_active = false` (free streaming, the comoving limit) drops both rules, and only `dt_max` applies.
 
-Not resolved by these rules, deliberately: the change of the flow velocity along a step and the
-spatial gradient a particle crosses. Both enter the error only as a product with `η_D·h`, i.e. at
-second order once `drag_tol` holds; `dt_max` caps them.
+The change of the flow velocity along a step and the spatial gradients are not resolved by these rules.
+They enter the error multiplied by `η_D·h`, so at second order once `drag_tol` holds, and `dt_max` caps
+them.
 
-Snapshots: one at every `initial_time + k·save_interval` strictly inside the window, and one at
-`final_time`, all hit exactly — the grid lands on them, no history is dropped. When the remaining
-distance to a snapshot is between one and two steps it is split in two equal steps, so no sliver
-step is taken.
+Snapshots are taken at every `initial_time + k·save_interval` inside the window and at `final_time`, all
+of which are grid points. When the distance to a snapshot is between one and two steps it is split in two
+equal steps.
 """
 function adaptive_time_grid(T_field::AbstractArray, tgrid::AbstractVector;
                             initial_time::Real, final_time::Real, save_interval::Real,
@@ -79,7 +71,7 @@ function adaptive_time_grid(T_field::AbstractArray, tgrid::AbstractVector;
     tg = Float64.(collect(tgrid))
     issorted(tg) || error("adaptive_time_grid: tgrid must be increasing")
 
-    # ── per-slice hottest rate and per-interval fastest change, over every cell ────────────────
+    # hottest rate per time slice and fastest change per interval, over every cell
     pres = (; DsT_linear, DsT_slope, DsT_offset, Tfo, DsT_quad, DsT_Tref)
     ηmax_slice = zeros(nt)
     ηdot = zeros(max(nt - 1, 1))
@@ -95,8 +87,7 @@ function adaptive_time_grid(T_field::AbstractArray, tgrid::AbstractVector;
             ηdot[j] = maximum(abs.(b .- a)) / dτ
         end
     end
-    # the table intervals [tg[j], tg[j+1]] overlapping [ta, tb]; outside the table the background
-    # is clamped (frozen), so the edge slice holds with zero rate of change.
+    # maxima over the table intervals that overlap [ta, tb]; outside the table the background is constant
     function rates(ta, tb)
         ja = clamp(searchsortedlast(tg, ta), 1, max(nt - 1, 1))
         jb = clamp(searchsortedlast(tg, tb), 1, max(nt - 1, 1))
@@ -112,7 +103,7 @@ function adaptive_time_grid(T_field::AbstractArray, tgrid::AbstractVector;
     function step_at(t)
         drag_active || return Float64(dt_max)
         h = Float64(dt_max)
-        for _ in 1:8                         # the window grows with h, so h only shrinks: converges
+        for _ in 1:8                         # h only shrinks, so this converges
             ηm, ηd = rates(t, t + h)
             hnew = Float64(dt_max)
             ηm > 0 && (hnew = min(hnew, drag_tol / ηm))
@@ -124,12 +115,12 @@ function adaptive_time_grid(T_field::AbstractArray, tgrid::AbstractVector;
         return h
     end
 
-    # ── snapshot targets: every t0 + k·si strictly inside, then tf ────────────────────────────
+    # snapshot times: every t0 + k·si inside the window, then tf
     tol = 1e-9 * max(1.0, abs(tf - t0))
     targets = Float64[]
     k = 1
     while true
-        s = t0 + k * si                      # computed, never accumulated
+        s = t0 + k * si
         s < tf - tol || break
         push!(targets, s); k += 1
     end
@@ -142,7 +133,7 @@ function adaptive_time_grid(T_field::AbstractArray, tgrid::AbstractVector;
             h = step_at(t)
             rem = s - t
             if rem <= h * (1 + 1e-12)
-                t = s                        # land exactly on the snapshot
+                t = s                        # land on the snapshot
             elseif rem < 2h
                 t = t + rem / 2
             else
@@ -159,10 +150,10 @@ end
 """
     check_time_grid(grid, initial_time, final_time, save_interval) -> save_steps
 
-Validate a caller's step boundaries and locate the snapshots on them: the grid must be finite,
-strictly increasing, start at `initial_time` and end at `final_time` (to 1e-9 relative), and
-contain every `initial_time + k·save_interval` inside the window to the same tolerance — a
-snapshot that is not on the grid is an error, never moved to the nearest point.
+Check step boundaries passed in by the caller and locate the snapshots on them. The grid must be finite,
+strictly increasing, start at `initial_time`, end at `final_time` and contain every
+`initial_time + k·save_interval` inside the window, all to 1e-9 relative. A snapshot time that is not on
+the grid is an error.
 """
 function check_time_grid(grid::AbstractVector, initial_time::Real, final_time::Real, save_interval::Real)
     g = Float64.(collect(grid))

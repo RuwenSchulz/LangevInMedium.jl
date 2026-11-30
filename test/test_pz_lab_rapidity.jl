@@ -1,45 +1,32 @@
-# ==============================================================================================
-# test_pz_lab_rapidity.jl — the p_z row against a code that actually has z  (2026-09-01)
+# test_pz_lab_rapidity.jl: the p_z row against an integrator with an explicit z.
 #
-# Why this exists. Every other p_z gate in this package checks the engine against a formula:
-# test_momentum_dims3.jl (R) checks ⟨p_z²⟩ ∝ (τ₀/τ)², test_bjorken_redshift_exact.jl checks the
-# whole distribution rescales by τ₀/τ. Both would pass just as happily if the frame convention
-# itself were wrong, because both are written in the same variables as the code under test.
+# `momenta[3, :]` is p_z* = m_T sinh(y − η_s), the longitudinal momentum in the frame comoving with the Bjorken
+# fluid at the particle's own η_s. The package stores neither z nor η_s, so a test in its own variables cannot
+# detect a wrong frame. The reference here integrates in Cartesian lab coordinates (t, z, p_x, p_y, p_z), reads
+# η_s = artanh(z/t) off the particle's position, boosts in and out, and streams z += (p_z/E)·dt.
 #
-# `momenta[3, :]` is not a lab p_z. It is p_z* = m_T sinh(y − η_s), the longitudinal momentum in
-# the frame comoving with the Bjorken fluid at the particle's own η_s — and the package stores no
-# z and no η_s, so nothing in it can detect a mistake in that identification. This file supplies
-# the missing instrument: a second, independently written integrator in plain Cartesian lab
-# coordinates that carries (t, z, p_x, p_y, p_z), reads the fluid rapidity off the particle's own
-# position as η_s = artanh(z/t), boosts in and out explicitly, and streams z += (p_z/E)·dt. It
-# never uses τ_a/τ_b, never assumes a clock, and never assumes p_z* means anything.
-#
-# It also pins the two conventions that are easy to get wrong and that no other test touches:
-#   * the position kernel's E = √(m² + p_⊥,lab² + p_z*²) is a mixed-frame energy, and that mixture
-#     is exactly the Milne streaming dx_⊥/dτ = p_⊥/E*;
-#   * dτ = cosh(η)dt − sinh(η)dz = dt* identically along any worldline, so the Milne step IS the
-#     local-rest-frame time and no dilation factor is missing longitudinally. The reference steps
-#     in lab time with dt* = (E*/E)·dt_lab; the engine steps in τ with no factor at all. If the
-#     clocks disagreed the two would relax for different amounts of LRF time and C2 would fail.
+# It also checks two conventions.
+#   - The position kernel's E = √(m² + p_⊥,lab² + p_z*²) mixes frames, which gives the Milne streaming
+#     dx_⊥/dτ = p_⊥/E*.
+#   - dτ = cosh(η)dt − sinh(η)dz = dt* along any worldline, so the Milne step is the rest-frame time. The
+#     reference steps in lab time with dt* = (E*/E)·dt_lab, the engine in τ without a factor.
 #
 # Gates
 #   C1  p_z* mean and width agree with the Cartesian reference within 3 s.e.
-#   C2  every decile of p_z* agrees (the shape, not two moments)
+#   C2  every decile of p_z* agrees
 #   C3  two-sample Kolmogorov–Smirnov on the full distribution
-#   C4  p_z* is independent of η_s — boost invariance, measured rather than assumed
-#   P1  pz_init = :comoving puts exact zeros in row 3 (and the transverse boost leaves them there)
-#   P2  pz_init = :thermal is the default: passing it explicitly is bit-identical to omitting it
-#   E1  track_eta_s is a passenger: momenta and positions are bit-identical with it on and off
-#   E2  under free streaming the reconstructed lab rapidity y = η_s + atanh(p_z*/E*) is conserved
-#       — a parameter-free identity that pins the log factor, the sign, the energy and the clock
-#   E3  the on-the-fly η_s equals a post-hoc integral over the returned snapshot history
+#   C4  p_z* is independent of η_s (boost invariance)
+#   P1  pz_init = :comoving puts zeros in row 3, and the transverse boost leaves them there
+#   P2  pz_init = :thermal is the default, bit-identically
+#   E1  track_eta_s changes no other output
+#   E2  under free streaming the lab rapidity y = η_s + atanh(p_z*/E*) is conserved to O(Δt)
+#   E3  the accumulated η_s equals a post-hoc integral over the returned snapshots
 #
-#   julia --project=Julia Julia/LangevInMedium.jl/test/test_pz_lab_rapidity.jl
-# ==============================================================================================
+#   julia --project=. test/test_pz_lab_rapidity.jl
 using Test, Random, Statistics, LangevInMedium
 
 const PZM    = 1.5          # charm
-const PZT    = 0.350        # static uniform bath: isolates the longitudinal sector
+const PZT    = 0.350        # static uniform bath
 const PZTAU0 = 0.6
 const PZTAUF = 4.0
 const PZDST  = 0.20
@@ -47,7 +34,7 @@ const PZN    = 8_000
 
 pz_taudrag(T) = LangevInMedium.Transport.tau_drag(T, PZM, PZDST)
 
-"One exact-OU step on a 3-vector in the LRF over LRF time `dt` — mirrors kernel_compute_all_forces_cpu!."
+"One exact-OU step on a 3-vector in the LRF over the time `dt`, as in kernel_compute_all_forces_cpu!."
 @inline function pz_ou_step!(p, T, dt, rng)
     td = pz_taudrag(T); td > 0 || return
     ηD = 1.0 / td; κ = 2.0 * PZM * T / td
@@ -61,9 +48,9 @@ pz_taudrag(T) = LangevInMedium.Transport.tau_drag(T, PZM, PZDST)
 end
 
 """
-The reference. Cartesian lab frame with an explicit z: η_s is read off the particle's own
-position, the boosts are written out, and the LRF time step is dt* = (E*/E)·dt_lab. Each particle
-runs on its own lab clock until its own Milne time sqrt(t²−z²) reaches PZTAUF.
+Reference integrator in the Cartesian lab frame with an explicit z. η_s is read off the particle's own position,
+the boosts are written out, and the LRF time step is dt* = (E*/E)·dt_lab. Each particle runs on its own lab clock
+until its Milne time sqrt(t²−z²) reaches PZTAUF.
 """
 function pz_cartesian_reference(; ystar0, eta0, pT, dtlab = 5.0e-3, seed = 20260901)
     rng = MersenneTwister(seed); n = length(ystar0)
@@ -121,8 +108,7 @@ function pz_engine(; pz0, pT, dt = 2.0e-3, dsave = PZTAUF - PZTAU0, DsT = PZDST,
 end
 
 """
-The sampler path (no `p_init`): this is the only way in, so it is the only place the p_z
-completion — and hence `pz_init` — actually runs.
+The sampler path (no `p_init`), the only one on which the p_z completion and `pz_init` act.
 """
 function pz_sampler_run(; steps_to = PZTAU0 + 0.5, kw...)
     xg = collect(0.0:0.5:60.0); tg = collect(PZTAU0:0.1:(PZTAUF + 0.5))
@@ -159,11 +145,10 @@ end
     rng  = MersenneTwister(99)
     pT   = [0.5 + 2.5 * rand(rng) for _ in 1:PZN]
     mT   = sqrt.(PZM^2 .+ pT .^ 2)
-    # a box in y − η_s: nothing thermal, nothing Gaussian, so a wrong frame cannot hide in a shape
+    # a box in y − η_s, neither thermal nor Gaussian
     ystar0 = [(-0.8 + 1.6 * rand(rng)) for _ in 1:PZN]
     pz0    = mT .* sinh.(ystar0)
-    # η_s spread wide and independent of p_z*: a boost-invariant ensemble, so the reference must
-    # return the same p_z* distribution the engine does even though only it knows where things are
+    # η_s spread wide and independent of p_z*, a boost-invariant ensemble
     eta0   = [(-1.5 + 3.0 * rand(rng)) for _ in 1:PZN]
 
     ref = pz_cartesian_reference(ystar0 = ystar0, eta0 = eta0, pT = pT)
@@ -190,22 +175,22 @@ end
         @test d < dcrit
     end
 
-    @testset "C4 p_z* is independent of η_s (boost invariance, measured)" begin
+    @testset "C4 p_z* is independent of η_s (boost invariance)" begin
         lo = ref.pzstar[ref.eta .< -0.7]; hi = ref.pzstar[ref.eta .> 0.7]
         @test min(length(lo), length(hi)) > 500
         @test abs(std(lo) / std(hi) - 1) < 0.06
     end
 
-    @testset "P1 pz_init = :comoving is EXACTLY zero" begin
-        # the transverse boost leaves row 3 alone, so exact zeros must survive to the t0 snapshot
+    @testset "P1 pz_init = :comoving is zero" begin
+        # the transverse boost leaves row 3 alone, so the zeros survive to the t0 snapshot
         _, mc, _ = pz_sampler_run(pz_init = :comoving)
         @test all(mc[1][3, :] .== 0.0)
-        @test !all(mc[end][3, :] .== 0.0)          # ... and the medium then does something to them
-        # the shipped default must not be zero, or P1 would pass for the wrong reason
+        @test !all(mc[end][3, :] .== 0.0)          # and the medium then changes them
+        # the default is not zero
         _, mt, _ = pz_sampler_run()
         @test !any(mt[1][3, :] .== 0.0)
         @test_throws ErrorException pz_sampler_run(pz_init = :bogus)
-        # :comoving is a statement about the p_z row; it is meaningless without one
+        # :comoving needs a p_z row
         @test_throws ErrorException pz_sampler_run(pz_init = :comoving, momentum_dimensions = 2,
                                                   bjorken_redshift = false)
     end
@@ -216,28 +201,23 @@ end
         @test a[3][end] == b[3][end]
     end
 
-    @testset "E1 track_eta_s is a passenger" begin
+    @testset "E1 track_eta_s changes no other output" begin
         off = pz_engine(pz0 = pz0, pT = pT)
         on  = pz_engine(pz0 = pz0, pT = pT, track_eta_s = true)
         @test length(off) == 3
         @test length(on)  == 4
         @test on[2][end] == off[2][end]            # momenta bit-identical
         @test on[3][end] == off[3][end]            # positions bit-identical
-        @test all(on[4][1] .== 0.0)                # η_s(τ0) := 0 by construction
+        @test all(on[4][1] .== 0.0)                # η_s(τ₀) = 0
         @test_throws ErrorException pz_engine(pz0 = pz0, pT = pT, track_eta_s = true,
                                               momentum_dimensions = 2)
     end
 
     @testset "E2 free streaming conserves the reconstructed lab rapidity" begin
-        # A huge DsT makes τ_drag ∝ DsT enormous, so η_D → 0 without taking the DsT == 0 branch
-        # (which glues momenta to the flow instead of leaving them alone). For a free particle the
-        # lab rapidity is a constant of the motion: η_s and p_z* both move, and their sum must not.
-        #
-        # The engine splits the two — the redshift is applied at the start of the step, the η_s
-        # increment uses the END-of-step p_z*/E* — so both are consistent first-order rules and y
-        # is conserved to O(Δt), not exactly. That is what this gate tests. A wrong sign, a missing
-        # log, the wrong energy or the wrong clock each break the identity at O(1) and would not
-        # converge at all.
+        # A very large DsT makes the drag negligible without taking the DsT == 0 branch. The lab rapidity of a
+        # free particle is constant, so η_s + atanh(p_z*/E*) must not move. The redshift acts at the start of
+        # the step and the η_s increment uses the end-of-step p_z*/E*, so y is conserved to O(Δt). A wrong sign,
+        # energy or clock would not converge.
         function drift(dt)
             t, m3, _, eta = pz_engine(pz0 = pz0, pT = pT, DsT = 1.0e12, track_eta_s = true,
                                       dt = dt, dsave = (PZTAUF - PZTAU0) / 4)
@@ -252,12 +232,12 @@ end
         n1, e1 = drift(2.0e-3)
         n2, e2 = drift(1.0e-3)
         @test n1 == 5 && n2 == 5
-        @test e1 < 2.0e-3                       # loose: an O(1) mistake misses this by decades
+        @test e1 < 2.0e-3                       # an O(1) mistake misses this by decades
         @test 0.35 < e2 / e1 < 0.70             # first order: halving Δt halves the drift
     end
 
-    @testset "E3 on-the-fly η_s equals the post-hoc integral" begin
-        # 0.1 fm divides the 3.4 fm evolution at Δt = 2e-3 exactly (34 intervals): no dropped tail
+    @testset "E3 the accumulated η_s equals the post-hoc integral" begin
+        # 0.1 fm divides the 3.4 fm evolution at Δt = 2e-3 (34 intervals)
         t, m3, _, eta = pz_engine(pz0 = pz0, pT = pT, track_eta_s = true, dsave = 0.1)
         acc = zeros(PZN)
         rate(k) = begin
@@ -271,8 +251,7 @@ end
             acc .+= 0.5 * (t[k] - t[k - 1]) .* (fprev .+ fnow)
             fprev = fnow
         end
-        # trapezoid over 40 snapshots vs the exact per-step sum: they agree to the snapshot
-        # resolution, which is the whole reason the accumulator lives inside the engine.
+        # trapezoid over the snapshots against the per-step sum: equal up to the snapshot resolution
         @test abs(mean(acc) - mean(eta[end])) < 2e-3
         @test abs(std(acc) / std(eta[end]) - 1) < 0.02
     end

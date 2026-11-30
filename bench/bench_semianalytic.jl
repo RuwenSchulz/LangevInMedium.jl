@@ -1,42 +1,28 @@
 #!/usr/bin/env julia
-# ==============================================================================================
-# bench_semianalytic.jl — the engine against closed forms, with plots.
+# bench_semianalytic.jl: the engine against closed forms, with plots
 #
-# Where this sits. `Projects/SemiAnalyticBenchmarks/bench_langevin_ou.jl` (B10) already pins the
-# Galilean ⟨p²⟩ relaxation, the 1/√N Monte-Carlo rate and the momentum autocorrelation. It lives in
-# the repo, drives the FP solvers alongside the engine, and tests the momentum sector only. This
-# one lives in the package (so it travels with the engine and needs nothing but the monorepo
-# environment) and takes the five closed forms B10 does not:
+#   (S1) Uhlenbeck–Ornstein phase-space covariance, σ_pp, σ_xx and σ_xp = (T/η)(1 − e^{−ηt}), from the
+#        ballistic to the diffusive regime. σ_xp combines the momentum and the position update, so it
+#        is sensitive to the operator splitting.
+#   (S2) BGK moment law. In a uniform bath a particle has not collided until t with probability
+#        e^{−t/τ_n} and is equilibrium-distributed otherwise, so for any observable g
+#             ⟨g⟩(t) = e^{−t/τ_n}⟨g⟩₀ + (1 − e^{−t/τ_n})⟨g⟩_eq.
+#        Checked over the whole relaxation curve at four Δt spanning a factor 100.
+#   (S3) free streaming with the Bjorken redshift. p_z(τ) = p_z(τ₀)τ₀/τ, and with the redshifting p_z
+#        in E
+#             x_⊥(τ) = x_⊥(τ₀) + (p_⊥/m_T²)·[√(m_T²τ² + a²) − √(m_T²τ₀² + a²)],  a = p_z(τ₀)τ₀.
+#        The scheme is first order here, because the redshift reads the start of the step and the
+#        position update the end. The block measures that order.
+#   (S4) the equilibrium shape. The |p| distribution against the Jüttner p^{d−1}e^{−(E−m)/T} with a
+#        two-sample KS statistic, in 2 and 3 momentum rows.
+#   (S5) the comoving blast wave (`DsT = 0`). Every quark carries p = m·γ(r)·v(r) at its own radius,
+#        so the check is made particle by particle.
 #
-#   (S1) the full Uhlenbeck–Ornstein phase-space covariance — σ_pp, σ_xx and, the sharp one,
-#        the position–momentum cross-correlation σ_xp = (T/η)(1 − e^{−ηt}). Nothing in the tree
-#        tests σ_xp, and it is exactly where an operator-split error between the momentum update
-#        and the position update would show up. Across the ballistic→diffusive crossover.
-#   (S2) the exact BGK moment law. In a uniform bath a particle survives to t with probability
-#        e^{−t/τ_n} and is otherwise equilibrium-distributed, so for any observable g
-#             ⟨g⟩(t) = e^{−t/τ_n}⟨g⟩₀ + (1 − e^{−t/τ_n})⟨g⟩_eq          (exact, all t)
-#        — the whole relaxation curve, not just its rate. Checked at four Δt spanning 100×, which
-#        is a gate on the 0.2.3 `−expm1` fix: with the old linearised Δt/τ_n the largest step
-#        relaxed 22 % too fast and this curve was simply wrong.
-#   (S3) free streaming with the Bjorken redshift, which has a closed form worth having:
-#        p_z(τ) = p_z(τ₀)τ₀/τ exactly, and since E depends on the redshifting p_z,
-#             x_⊥(τ) = x_⊥(τ₀) + (p_⊥/m_T²)·[√(m_T²τ² + a²) − √(m_T²τ₀² + a²)],  a = p_z(τ₀)τ₀
-#        The engine is first order here by construction (the redshift reads the start of the step,
-#        the position update the END), so this block measures the order, not exactness.
-#   (S4) the relativistic equilibrium shape, not its moments: the |p| histogram against the exact
-#        Jüttner p^{d−1}e^{−(E−m)/T} with a two-sample KS statistic, in 2 and 3 momentum rows.
-#   (S5) the comoving blast wave (`DsT = 0`), which is exact per particle: every quark carries
-#        p = m·γ(r)·v(r) at its own radius, so the predicted momentum can be checked against the
-#        measured one particle by particle rather than through an ensemble moment.
+# Figures: bench/results/figures/semianalytic_*.png, one per block and a summary sheet.
 #
-# Figures: bench/results/figures/semianalytic_*.png (one panel per block, plus a summary sheet).
-#
-#   julia --project=Julia Julia/LangevInMedium.jl/bench/bench_semianalytic.jl
-#   LIM_BENCH_QUICK=1 ...       smaller ensembles (≈ ⅓ the wall time)
-#   LIM_NOPLOT=1 ...            numbers only, no Plots dependency
-#
-# Accuracy, not speed: every target is a closed form, so machine load cannot move any number here.
-# ==============================================================================================
+#   julia --project=. bench/bench_semianalytic.jl
+#   LIM_BENCH_QUICK=1 ...       smaller ensembles (about ⅓ of the wall time)
+#   LIM_NOPLOT=1 ...            numbers only, no Plots
 include(joinpath(@__DIR__, "bench_common.jl"))
 using QuadGK, Bessels, Printf
 
@@ -63,26 +49,23 @@ const ETA  = eta_drag(TBATH)
 const TAUD = 1 / ETA
 
 println("="^94)
-println("LangevInMedium — semi-analytic benchmarks   (m = $M GeV, T = $TBATH GeV, D_sT = $DST)")
+println("LangevInMedium, semi-analytic benchmarks   (m = $M GeV, T = $TBATH GeV, D_sT = $DST)")
 println("η_D = $(fmt(ETA; d=4)) fm⁻¹, τ_drag = $(fmt(TAUD; d=4)) fm" * (QUICK ? "   [QUICK]" : ""))
 println("="^94)
 
-# ══════════════════════════════════════════════════════════════════════════════════════════════
-# (S1) Uhlenbeck–Ornstein phase-space covariance — σ_pp, σ_xx, σ_xp
-# ══════════════════════════════════════════════════════════════════════════════════════════════
-# The Galilean branch (`relativistic = false`) IS the classic OU process: dp = −ηp dt + √κ dW with
-# κ = 2mTη, and dx = p/m dt. From a thermal initial momentum at x = 0 the exact per-component
-# moments are (Chandrasekhar 1943, Rev. Mod. Phys. 15, 1 §II):
-#     σ_pp(t) = mT                                            (stationary from the start)
-#     σ_xx(t) = 2(T/m)/η² · (ηt − 1 + e^{−ηt})                 ballistic t², diffusive 2D_s t
-#     σ_xp(t) = (T/η)(1 − e^{−ηt})                             the cross-correlation
-# σ_xp is the one to watch: it is built from the momentum update and the position update together,
-# so an operator-split or an off-by-one-step error shows there first, while σ_pp and σ_xx can each
-# look right on their own.
-println("\n── (S1) Uhlenbeck–Ornstein phase-space covariance (Galilean, exact) ──")
+# --- (S1) Uhlenbeck–Ornstein phase-space covariance σ_pp, σ_xx, σ_xp ---
+# The Galilean branch (`relativistic = false`) is the OU process dp = −ηp dt + √κ dW with κ = 2mTη and
+# dx = p/m dt. From a thermal initial momentum at x = 0 the moments per component are (Chandrasekhar,
+# Rev. Mod. Phys. 15, 1 (1943), §II)
+#     σ_pp(t) = mT                                  stationary
+#     σ_xx(t) = 2(T/m)/η² · (ηt − 1 + e^{−ηt})      ballistic t², diffusive 2D_s t
+#     σ_xp(t) = (T/η)(1 − e^{−ηt})                  cross-correlation
+# An error in the operator splitting, or an offset of one step between the two updates, shows first
+# in σ_xp.
+println("\n--- (S1) Uhlenbeck–Ornstein phase-space covariance (Galilean, exact) ---")
 let N = QUICK ? 100_000 : 400_000
     dt = 0.004 * TAUD
-    tf = 1440 * dt                      # 24 saves × 60 steps, so save_interval divides exactly
+    tf = 1440 * dt                      # 24 saves × 60 steps, so save_interval divides the run
     p0 = sqrt(M * TBATH) .* randn(MersenneTwister(11), 2, N)       # thermal (Maxwell) IC
     x0 = zeros(2, N)
     xg, tg, Tf, Vf = box_fields(TBATH; tf = tf)
@@ -102,7 +85,7 @@ let N = QUICK ? 100_000 : 400_000
             rel(spp, e_pp), M * TBATH, sem)
     @printf("  σ_xx: worst |meas/exact − 1| = %.4f  over ηt ∈ [%.2f, %.1f] (ballistic → diffusive)\n",
             rel(sxx, e_xx), ETA * tt[2], ETA * tt[end])
-    @printf("  σ_xp: worst |meas/exact − 1| = %.4f  ← the cross-correlation nothing else tests\n",
+    @printf("  σ_xp: worst |meas/exact − 1| = %.4f\n",
             rel(sxp, e_xp))
     gate!(rel(spp, e_pp) < 0.02, "(S1) σ_pp = mT at every t")
     gate!(rel(sxx, e_xx) < 0.02, "(S1) σ_xx = 2(T/m)/η²·(ηt − 1 + e^{−ηt}) across the crossover")
@@ -121,31 +104,26 @@ let N = QUICK ? 100_000 : 400_000
     end
 end
 
-# ══════════════════════════════════════════════════════════════════════════════════════════════
-# (S2) the exact BGK moment law, at four step sizes spanning 100×
-# ══════════════════════════════════════════════════════════════════════════════════════════════
-# A BGK/RTA particle in a uniform bath either has not collided (probability e^{−t/τ_n}, so it still
-# carries its initial momentum) or has, in which case it is Jüttner-distributed — and stays so
-# under further collisions. Hence for any observable g, exactly and at all t,
+# --- (S2) BGK moment law at four step sizes spanning a factor 100 ---
+# A BGK particle in a uniform bath has not collided with probability e^{−t/τ_n} and then still carries
+# its initial momentum. After its first collision it is Jüttner-distributed and stays so. Hence for
+# any observable g and at all t
 #       ⟨g⟩(t) = e^{−t/τ_n}⟨g⟩₀ + (1 − e^{−t/τ_n})⟨g⟩_eq.
-# This is a much stronger statement than "the ℓ=1 mode decays at 1/τ_n": it fixes the entire curve.
-# It also only holds if the per-step collision probability is exact — with the linearised Δt/τ_n
-# the engine carried before 0.2.3, the Δt = 0.2 curve relaxed 22 % too fast.
-println("\n── (S2) exact BGK moment law ⟨g⟩(t) = e^{−t/τ_n}⟨g⟩₀ + (1−e^{−t/τ_n})⟨g⟩_eq ──")
+# The engine follows this at any Δt because the collision probability per step is 1 − e^{−Δt/τ_n}.
+println("\n--- (S2) exact BGK moment law ⟨g⟩(t) = e^{−t/τ_n}⟨g⟩₀ + (1−e^{−t/τ_n})⟨g⟩_eq ---")
 let N = QUICK ? 100_000 : 300_000
     τn   = tau_n_main3(TBATH, M, DST)
     p2eq = jmean(p -> p^2, M, TBATH, 2)
     tf   = 3.0
     x0 = zeros(2, N); x0[1, :] .= 50.0
-    p0 = zeros(2, N); p0[1, :] .= 2.5                     # far from equilibrium, and ℓ=1 loaded
+    p0 = zeros(2, N); p0[1, :] .= 2.5                     # far from equilibrium, with a current
     p2_0 = 2.5^2
     curves = Any[]
     worst = 0.0
     println("    Δt      Δt/τ_n    worst |⟨p²⟩ meas/exact − 1|   worst |⟨p_x⟩ meas/exact − 1|")
     for dt in (QUICK ? (0.002, 0.05, 0.2) : (0.002, 0.02, 0.1, 0.2))
         xg, tg, Tf, Vf = box_fields(TBATH; tf = tf + 0.5)
-        # the save cadence must be a multiple of Δt and at least Δt — at Δt = 0.2 a tf/30 = 0.1
-        # cadence is shorter than one step and the driver (rightly) refuses.
+        # The save interval must be a multiple of Δt and at least Δt.
         save = max(round(tf / 30 / dt) * dt, dt)
         tt, mm, _ = run_fields(CPUBackend(), xg, tg, Tf, Vf; M, DsT = DST, N, dt, tfinal = tf,
             save = save, x0 = x0, p0 = p0, seed = 21, collision_mode = :rta)
@@ -164,7 +142,7 @@ let N = QUICK ? 100_000 : 300_000
     gate!(worst < 0.03, "(S2) the whole ⟨p²⟩(t) curve follows the exact BGK law at every Δt (3 %)")
     if !NOPLOT
         cols = [:steelblue, :firebrick, :seagreen, :darkorange]
-        # the exact law drawn once as a wide pale band, the engines as markers on top of it
+        # exact law as a wide pale line, engine results as markers
         tt_ref = range(0, tf; length = 200)
         e_ref  = [exp(-t / τn) * p2_0 + (1 - exp(-t / τn)) * p2eq for t in tt_ref]
         pa = plot(tt_ref, e_ref; lw = 7, c = :gray85,
@@ -174,7 +152,6 @@ let N = QUICK ? 100_000 : 300_000
             scatter!(pa, tt, m_p2; m = :circle, ms = 4, c = cols[mod1(i, 4)], label = "engine Δt = $dt")
         end
         hline!(pa, [p2eq]; ls = :dot, c = :black, label = "Jüttner ⟨p²⟩")
-        # the residual is where the fix is visible: pre-0.2.3 the Δt = 0.2 curve sat ~20 % low here
         pb = plot(; xlabel = "t [fm]", ylabel = "⟨p²⟩ engine / exact − 1",
                   title = "(S2) residual — no Δt trend left", ylims = (-0.06, 0.06))
         for (i, (dt, tt, m_p2, e_p2)) in enumerate(curves)
@@ -187,17 +164,13 @@ let N = QUICK ? 100_000 : 300_000
     end
 end
 
-# ══════════════════════════════════════════════════════════════════════════════════════════════
-# (S3) free streaming with the Bjorken redshift — closed form, and the scheme's order
-# ══════════════════════════════════════════════════════════════════════════════════════════════
-# `collision_mode = :none` with `bjorken_redshift = true` is integrable: p_⊥ is constant, p_z*
-# telescopes to p_z(τ₀)τ₀/τ, and the transverse position follows from dx/dτ = p_⊥/E(τ) with
-# E(τ)² = m_T² + (p_z(τ₀)τ₀/τ)²:
-#       x(τ) = x(τ₀) + (p_⊥/m_T²)·[√(m_T²τ² + a²) − √(m_T²τ₀² + a²)],   a = p_z(τ₀)·τ₀
-# The engine is first order here by construction — the redshift kernel reads the start of the step
-# (which is what makes it the exact free-streaming solution over the interval) while the position
-# update reads the END — so the right question is the order, not the residual.
-println("\n── (S3) free streaming + Bjorken redshift: closed form and convergence order ──")
+# --- (S3) free streaming with the Bjorken redshift ---
+# With `collision_mode = :none` and `bjorken_redshift = true` p_⊥ is constant, p_z* = p_z(τ₀)τ₀/τ and
+# dx/dτ = p_⊥/E(τ) with E(τ)² = m_T² + (p_z(τ₀)τ₀/τ)², so
+#       x(τ) = x(τ₀) + (p_⊥/m_T²)·[√(m_T²τ² + a²) − √(m_T²τ₀² + a²)],   a = p_z(τ₀)·τ₀.
+# The redshift reads the start of the step, which makes it exact over the step, and the position
+# update reads the end. The positions are therefore first order in Δt.
+println("\n--- (S3) free streaming + Bjorken redshift: closed form and convergence order ---")
 let N = 20_000, τ0 = 0.4, τf = 6.0, pT = 1.2
     mT = sqrt(M^2 + pT^2)
     xg = collect(0.0:0.25:60.0); tg = collect(τ0:0.1:(τf + 0.5))
@@ -216,9 +189,8 @@ let N = 20_000, τ0 = 0.4, τf = 6.0, pT = 1.2
     for dt in dts
         tt_, mm_, xx_ = go(dt)
         tt = collect(tt_)
-        # every particle has the same p_⊥ but its own p_z(τ₀), drawn by the thermal completion.
-        # The single-particle closed form is exact, so the ensemble prediction is its average over
-        # the sampled p_z(τ₀) — no distributional assumption enters.
+        # All particles have the same p_⊥ and their own thermal p_z(τ₀). The prediction is the
+        # single-particle closed form averaged over the sampled p_z(τ₀).
         a_i = view(mm_[1], 3, :) .* τ0
         xe  = [mean(8.0 .+ (pT / mT^2) .* (sqrt.(mT^2 * τ^2 .+ a_i .^ 2) .- sqrt.(mT^2 * τ0^2 .+ a_i .^ 2)))
                for τ in tt]
@@ -230,7 +202,7 @@ let N = 20_000, τ0 = 0.4, τf = 6.0, pT = 1.2
     ord = log(errs[1] / errs[end]) / log(dts[1] / dts[end])
     @printf("  ⟨x_⊥(τ)⟩ vs the per-particle closed form: max |Δx| = %s fm\n",
             join([fmt(e; d = 7) for e in errs], ", "))
-    @printf("      at Δt = %s  ⇒  convergence order %.2f (the scheme is first order by construction)\n",
+    @printf("      at Δt = %s  ⇒  convergence order %.2f (the scheme is first order)\n",
             join(string.(dts), ", "), ord)
     gate!(0.7 < ord < 1.4, "(S3) x_⊥(τ) converges to the closed form at first order (measured $(fmt(ord; d=2)))")
     wz = maximum(abs.(pz2 ./ e_pz2 .- 1))
@@ -252,14 +224,11 @@ let N = 20_000, τ0 = 0.4, τf = 6.0, pT = 1.2
     end
 end
 
-# ══════════════════════════════════════════════════════════════════════════════════════════════
-# (S4) the equilibrium shape, not its moments
-# ══════════════════════════════════════════════════════════════════════════════════════════════
-# ⟨p²⟩ agreeing with the Jüttner value does not say the distribution IS Jüttner — the 0.2.1 audit
-# added a tail gate for exactly that reason (a 16.5 % tail error hid under a correct ⟨p²⟩). Here the
-# whole |p| distribution is compared to P(p) ∝ p^{d−1}e^{−(E−m)/T} by a two-sample KS statistic
-# against an independent rejection sample, in 2 and 3 momentum rows.
-println("\n── (S4) equilibrium shape: |p| distribution vs the exact Jüttner (KS) ──")
+# --- (S4) equilibrium shape ---
+# A correct ⟨p²⟩ does not fix the distribution. Here the whole |p| distribution is compared with
+# P(p) ∝ p^{d−1}e^{−(E−m)/T}, with a two-sample KS statistic against an independent rejection sample,
+# in 2 and 3 momentum rows.
+println("\n--- (S4) equilibrium shape: |p| distribution vs the exact Jüttner (KS) ---")
 let N = QUICK ? 60_000 : 200_000
     ksres = Any[]
     for d in (2, 3)
@@ -280,7 +249,7 @@ let N = QUICK ? 60_000 : 200_000
         end
         crit = 1.36 * sqrt(2 / N)                     # 95 % two-sample critical value
         @printf("  %d momentum rows: KS = %.5f   (95 %% critical %.5f at N = %d)  %s\n",
-                d, ks, crit, N, ks < crit ? "consistent" : "DIFFERENT")
+                d, ks, crit, N, ks < crit ? "consistent" : "different")
         gate!(ks < 2 * crit, "(S4) $d rows: |p| distribution is the exact Jüttner (KS $(fmt(ks; d=5)) < $(fmt(2crit; d=5)))")
         push!(ksres, (d, meas, ref, ks))
     end
@@ -304,14 +273,10 @@ let N = QUICK ? 60_000 : 200_000
     end
 end
 
-# ══════════════════════════════════════════════════════════════════════════════════════════════
-# (S5) the comoving blast wave — exact per particle
-# ══════════════════════════════════════════════════════════════════════════════════════════════
-# `DsT = 0` glues every quark to the flow, so it does not merely reproduce an ensemble average: at
-# its own radius each particle must carry exactly p = m·γ(r)·v(r) along r̂. That makes the check
-# per-particle, which is far sharper than any moment — and it is the limit three places in the tree
-# used to call "free streaming" (it is not; `collision_mode = :none` is, and both are plotted here).
-println("\n── (S5) comoving blast wave: p = m·γ(r)·v(r), per particle ──")
+# --- (S5) comoving blast wave ---
+# With `DsT = 0` every quark moves with the flow and carries p = m·γ(r)·v(r) along r̂ at its own radius,
+# so the check is made per particle. Free streaming (`collision_mode = :none`) is run for comparison.
+println("\n--- (S5) comoving blast wave: p = m·γ(r)·v(r), per particle ---")
 let N = QUICK ? 20_000 : 60_000
     vmax = 0.6
     xg = collect(0.0:0.25:20.0); tg = collect(0.4:0.1:4.0)
@@ -326,12 +291,9 @@ let N = QUICK ? 20_000 : 60_000
         ones(length(pg), length(rg)), Tf, Vf, (xg, tg); x_init = x0, p_init = p0,
         N_particles = N, Δt = Δt, initial_time = 0.4, final_time = 3.4, save_interval = 3.0,
         m = M, dimensions = 2, Tfo = 0.0, kw...))
-    # The comparison carries a one-step lag, and it is physics, not slop. Within a step the glue
-    # kernel writes p = m·γ(r)v(r) at the particle's current radius and the position kernel then
-    # streams it; the snapshot therefore pairs a momentum set at r_before with a position r_after,
-    # Δr = v·Δt. So the residual is m·d(γv)/dr·v·Δt = O(Δt) by construction and the right statement
-    # is its order, not its size. (At Δt = 10⁻³, v = 0.5 and dv/dr = 0.075 fm⁻¹ that predicts
-    # ≈ 8·10⁻⁵ GeV, which is what comes out.)
+    # Within a step the momentum is set to m·γ(r)v(r) at the current radius and the position is then
+    # streamed by Δr = v·Δt. A snapshot pairs the momentum of the old radius with the new position, so
+    # the residual is m·d(γv)/dr·v·Δt. The gate checks its order in Δt.
     local meas, pred, mf, r_fine, res_fine
     worsts = Float64[]; dts = QUICK ? (2e-3, 5e-4) : (4e-3, 2e-3, 1e-3, 5e-4)
     for dt in dts
@@ -343,30 +305,26 @@ let N = QUICK ? 20_000 : 60_000
         push!(worsts, maximum(abs.(meas .- pred)))
         dt == last(dts) && (r_fine = r_end; res_fine = meas .- pred)
     end
-    _, mfh, _ = go(DsT = DST, collision_mode = :none)            # free streaming, for the contrast
+    _, mfh, _ = go(DsT = DST, collision_mode = :none)            # free streaming
     mf = mfh[end]
     ord = log(worsts[1] / worsts[end]) / log(dts[1] / dts[end])
     @printf("  comoving: worst per-particle |p_meas − m·γ(r)v(r)| = %s GeV\n",
             join([fmt(w; d = 7) for w in worsts], ", "))
-    @printf("      at Δt = %s  ⇒  order %.2f (the one-step lag; it is NOT a modelling error)\n",
+    @printf("      at Δt = %s  ⇒  order %.2f (the one-step lag)\n",
             join(string.(dts), ", "), ord)
     @printf("  ⟨|p|⟩ comoving = %.5f GeV   vs free streaming (:none) = %.5f GeV   (ratio %.3f)\n",
             mean(meas), mean(vec(sqrt.(sum(abs2, mf; dims = 1)))),
             mean(meas) / mean(vec(sqrt.(sum(abs2, mf; dims = 1)))))
     gate!(0.7 < ord < 1.4 && worsts[end] < 1e-4,
-          "(S5) the glued momentum is m·γ(r)·v(r) up to the O(Δt) streaming lag (order $(fmt(ord; d=2)))")
+          "(S5) the comoving momentum is m·γ(r)·v(r) up to the O(Δt) streaming lag (order $(fmt(ord; d=2)))")
     if !NOPLOT
-        # The gate is per particle, so the figure is too. Left: every particle's own residual
-        # against the closed form at its own radius, with the predicted one-step lag
-        # m·d(γv)/dr·v·Δt drawn through it — a histogram of |p| would hide exactly the
-        # per-particle information the gate is built on. Right: that residual is O(Δt).
-        nsub = min(length(r_fine), 4000)      # a readable scatter, not 60 000 overplotted dots
+        # Left panel: the residual of each particle at its own radius, with the predicted one-step lag.
+        # Right panel: the worst residual against Δt.
+        nsub = min(length(r_fine), 4000)      # a subset, to keep the scatter plot readable
         sub  = round.(Int, range(1, length(r_fine); length = nsub))
         rr_s = r_fine[sub]; res_s = res_fine[sub]
-        # The momentum is written at r_before and compared against the closed form at r_after, so
-        # the residual is negative and equals −m·d(γv)/dr·v·Δt — the particle carries the momentum
-        # of the radius it has just left. Beyond r = 8 fm the flow profile saturates, dv/dr = 0,
-        # and the residual vanishes identically: that step is the prediction, not an artefact.
+        # The particle carries the momentum of the radius it has just left, so the residual is
+        # −m·d(γv)/dr·v·Δt. Beyond r = 8 fm the flow profile saturates and the residual vanishes.
         dvdr(r) = r < 8.0 ? vmax / 8.0 : 0.0
         lag(r) = (v = vprof(min(r, last(xg))); -M * dvdr(r) / (1 - v^2)^1.5 * v * last(dts))
         rline = range(0, maximum(rr_s); length = 400)

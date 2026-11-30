@@ -12,3 +12,5 @@ Manifest.toml
 .julia/
 deps/
 
+# local tooling
+.vscode/

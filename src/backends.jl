@@ -12,17 +12,17 @@ abstract type AbstractBackend end
 """
     CPUBackend <: AbstractBackend
 
-Run on the CPU (single-threaded loops over particles). Always available; seedable through
-`Random.seed!` — every draw goes through the task-local default RNG.
+Run on the CPU, with single-threaded loops over the particles. All draws go through the task-local
+default RNG, so a run is reproducible under `Random.seed!`.
 """
 struct CPUBackend <: AbstractBackend end
 
 """
     GPUBackend <: AbstractBackend
 
-Run on a CUDA device. The methods exist only after `using CUDA` (they are attached by a
-Requires.jl hook); the device RNG (CURAND) is not seedable, so GPU runs are reproducible in
-their ensemble moments, not bit for bit. Extras over the CPU path: on-the-fly freeze-out capture
+Run on a CUDA device. The methods exist only after `using CUDA` (attached by a Requires.jl hook). The
+device has its own RNG, which `Random.seed!` does not seed, so a GPU run agrees with a CPU run in the
+ensemble and not particle by particle. Beyond the CPU path it offers freeze-out capture
 (`freezeout_capture`) and the drift-midpoint momentum step (`integrator_mode = 1`).
 """
 struct GPUBackend <: AbstractBackend end
