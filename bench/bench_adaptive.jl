@@ -1,23 +1,21 @@
 #!/usr/bin/env julia
-# ==============================================================================================
-# bench_adaptive.jl — what the variable time step buys, and what it costs, on a production-shaped run.
+# bench_adaptive.jl: accuracy and cost of the variable time step on a cooling medium
 #
-# The question: on a cooling fireball, does `adaptive_dt = true` reproduce the fixed-Δt answer at
-# fewer steps, and is the variable step actually better than a uniform step of the same cost?
+# The benchmark asks whether `adaptive_dt = true` reproduces the fixed-Δt result with fewer steps,
+# and whether it does better than a uniform step of the same cost.
 #
-# Setup: the examples' Bjorken fireball (T₀ = 0.5 GeV at τ₀ = 0.4 fm, Gaussian σ = 4 fm, radial flow
-# to 0.65), LP1-like charm (m = 1.5, D_sT = 0.11634), 3 momentum rows with the Bjorken redshift on
-# the lab momenta, FONLL-shaped initial condition. One initial condition, drawn on the host and
-# handed to every run, so the runs differ only by their step and their noise.
+# Background: T₀ = 0.5 GeV at τ₀ = 0.4 fm, Bjorken cooling, a Gaussian profile with σ = 4 fm and a
+# radial flow up to 0.65. Charm with m = 1.5 GeV and D_sT = 0.11634, three momentum rows, the Bjorken
+# redshift on the lab momenta, and a FONLL-shaped initial condition. The initial condition is drawn
+# once on the host and handed to every run, so the runs differ only by their step and their noise.
 #
-# Runs: fixed Δt = 2.5e-4 (the reference), fixed 1e-3 (production), adaptive at four drag
-# tolerances, and a fixed Δt with the same step count as adaptive tol = 0.01 (the cost-matched
-# control). For every run and snapshot: ⟨p_T⟩, ⟨p_T²⟩, ⟨p·r̂⟩ (the radial flow the quarks picked
-# up) and ⟨r²⟩, as % deviations from the reference, each with the 1σ noise of the difference.
+# Runs: fixed Δt = 2.5e-4 (the reference), fixed Δt = 1e-3, adaptive at four drag tolerances, and a
+# fixed Δt with the same number of steps as the adaptive run at tol = 0.01. For every run and
+# snapshot the script prints ⟨p_T⟩, ⟨p_T²⟩, ⟨p·r̂⟩ and ⟨r²⟩ as % deviations from the reference, each
+# with the 1σ noise of the difference.
 #
-#   julia --project=Julia Julia/LangevInMedium.jl/bench/bench_adaptive.jl
-#   LIM_NOGPU=1 ... runs on the CPU at N = 2·10⁵ (slower, noisier)
-# ==============================================================================================
+#   julia --project=. bench/bench_adaptive.jl
+#   LIM_NOGPU=1 ...        runs on the CPU at N = 2·10⁵ (slower and noisier)
 include(joinpath(@__DIR__, "bench_common.jl"))
 using Dates
 
@@ -36,8 +34,8 @@ function fireball(; T0 = 0.50, σ = 4.0, vmax = 0.65, T_floor = 0.05, rmax = 26.
 end
 const XG, TG, TF, VF = fireball()
 
-# the initial condition: FONLL-shaped p_T (1 + (p/2.1)²)^−3.1 at fixed r-profile, isotropic azimuth,
-# local-rest-frame momenta (the engine boosts them); drawn once
+# Initial condition, drawn once. FONLL-shaped p_T (1 + (p/2.1)²)^−3.1, Gaussian positions, isotropic
+# azimuth. The momenta are local-rest-frame momenta, and the engine boosts them.
 function initial_condition(N; seed = 2026)
     rng = MersenneTwister(seed)
     x = 3.0 .* randn(rng, 2, N)
@@ -77,12 +75,12 @@ steps_of(kw) = haskey(kw, :Δt) ? round(Int, (τf - τ0) / kw[:Δt]) :
 
 const n_adapt = steps_of((; adaptive_dt = true, adaptive_drag_tol = 0.01))
 const dt_matched = (τf - τ0) / n_adapt
-# the cost-matched uniform step must land on the snapshots; round to the nearest divisor of SAVE
+# The cost-matched uniform step must land on the snapshots, so it is rounded to a divisor of SAVE.
 const dt_ctrl = SAVE / round(SAVE / dt_matched)
 
 const RUNS = [
     ("fixed Δt=2.5e-4 (ref)", (; Δt = 2.5e-4)),
-    ("fixed Δt=1e-3 (prod)",  (; Δt = 1e-3)),
+    ("fixed Δt=1e-3",         (; Δt = 1e-3)),
     ("adaptive tol=0.005",    (; adaptive_dt = true, adaptive_drag_tol = 0.005)),
     ("adaptive tol=0.01",     (; adaptive_dt = true, adaptive_drag_tol = 0.01)),
     ("adaptive tol=0.02",     (; adaptive_dt = true, adaptive_drag_tol = 0.02)),
@@ -90,8 +88,8 @@ const RUNS = [
     (@sprintf("fixed Δt=%.4g (cost-matched)", dt_ctrl), (; Δt = dt_ctrl)),
 ]
 
-@printf("bench_adaptive — %s, %s, N = %d\n", Dates.format(now(), "yyyy-mm-dd HH:MM"), GPU ? "GPU" : "CPU", N)
-@printf("fireball τ %.1f → %.1f fm, T₀ = %.2f GeV; m = %.1f, D_sT = %.5f; η_D(T₀) = %.2f fm⁻¹\n",
+@printf("bench_adaptive, %s, %s, N = %d\n", Dates.format(now(), "yyyy-mm-dd HH:MM"), GPU ? "GPU" : "CPU", N)
+@printf("background τ %.1f → %.1f fm, T₀ = %.2f GeV; m = %.1f, D_sT = %.5f; η_D(T₀) = %.2f fm⁻¹\n",
         τ0, τf, TF[1, 1], M, DST, (TF[1, 1]^2 / (M * DST)) / HBARC)
 results = [run(l; kw...) for (l, kw) in RUNS]
 ref = results[1]
@@ -112,10 +110,10 @@ for (res, (l, kw)) in zip(results, RUNS)
     end
 end
 
-# ── gate: the default tolerance must reproduce the reference within 3σ on every observable and
-# snapshot. σ treats the two runs as independent; they share the initial condition, so it is
-# conservative. The flag lives in a Ref: a bare `ok = false` in a top-level loop would make a new
-# local and the gate would print PASS after its failures (Julia's soft-scope rule).
+# --- gate ---
+# The default tolerance must reproduce the reference within 3σ on every observable and snapshot. σ
+# treats the two runs as independent. They share the initial condition, so this is conservative. The
+# flag is a Ref because an assignment in a top-level loop would create a new local variable.
 const OK = Ref(true)
 function gate(res, ref)
     for k in 2:length(ref.tp), f in (:pT, :pT2, :pr, :r2)
@@ -129,7 +127,7 @@ function gate(res, ref)
 end
 gate(results[findfirst(r -> r.label == "adaptive tol=0.01", results)], ref)
 n_prod = steps_of((; Δt = 1e-3))
-@printf("\ndefault adaptive: %d steps vs %d at the production Δt = 1e-3 (%.1f× fewer)\n", n_adapt, n_prod, n_prod / n_adapt)
+@printf("\ndefault adaptive: %d steps against %d at Δt = 1e-3 (%.1f× fewer)\n", n_adapt, n_prod, n_prod / n_adapt)
 println(OK[] ? "[PASS] bench_adaptive: the default tolerance reproduces the reference within 3σ" :
                "[FAIL] bench_adaptive")
 OK[] || exit(1)

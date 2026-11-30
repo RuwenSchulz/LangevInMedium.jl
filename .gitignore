@@ -12,5 +12,6 @@ Manifest.toml
 .julia/
 deps/
 
-# Claude Code agent worktrees (tooling artifacts; contain their own .git)
+# local tooling
 .claude/
+.vscode/

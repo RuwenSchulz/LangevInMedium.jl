@@ -1,48 +1,42 @@
 # Examples
 
-Five runnable setups, smallest first. Each is standalone, prints measured numbers next to the
-closed form or the expectation they should match, and writes a figure to `examples/figures/`.
+Five runnable setups, smallest first. Each prints its measured numbers next to the closed form or the
+expectation and writes a figure to `examples/figures/`.
 
 ```sh
 julia --project=. examples/01_uniform_bath.jl
 LIM_NOPLOT=1 julia --project=. examples/01_uniform_bath.jl   # numbers only
 ```
 
-They share `example_common.jl`, which holds the two background builders (`uniform_bath`,
-`bjorken_fireball`), a FONLL-shaped initial density, and an independent Jüttner sampler used as a
-reference. None of that is part of the package — it is the boilerplate a driver would otherwise
-carry, kept out of the way so each example is only about the engine.
+They share `example_common.jl`, which holds two background builders (`uniform_bath`,
+`bjorken_fireball`), a FONLL-shaped initial density and a Jüttner sampler used as an independent
+reference. It is not part of the package.
 
-| | what it sets up | what to look at |
+| | setup | what it shows |
 |---|---|---|
-| `01_uniform_bath.jl` | a box at fixed `T`, no flow, a δ-function initial momentum | ⟨p²⟩ → the Jüttner value, the ℓ=1 current decaying at exactly `(K₂/K₃)η_D`, the MSD slope = `2·d·D_s`, and the final `\|p\|` histogram on top of the exact Jüttner. Everything here has a closed form — if the engine breaks, it breaks here first |
-| `02_bjorken_fireball.jl` | a cooling, radially expanding fireball; the engine samples from a FONLL-shaped density; `DsT_linear`; freeze-out read off the snapshots | the radial flow picking the `p_T` spectrum up, and the freeze-out/initial ratio. Also the cost of doing freeze-out from snapshots: it is resolved to the save cadence, not to `Δt` |
-| `03_four_limits.jl` | Langevin, RTA, `DsT = 0`, `DsT → 0⁺` and `collision_mode = :none`, on one background | **the example to read if you read one.** The three weak-coupling settings are three different limits: `DsT = 0` is *comoving* (`p = m·γ·v`, no thermal width), `DsT → 0⁺` is *thermal* comoving (23 % higher `⟨p_x⟩` in this setup), and free streaming is `:none` |
-| `04_pz_and_rapidity.jl` | `momentum_dimensions = 3`, both `pz_init` modes, the Bjorken redshift, `track_eta_s` | what row 3 *means* (`p_z* = m_T sinh(y − η_s)`, not a lab `p_z`), how fast the two initialisations are forgotten, and the `dN/dy` kernel `P(K)` that makes `dN/dy = ρ(η_s) ⊛ P(K)` exact |
-| `05_gpu_freezeout.jl` | the GPU path with `freezeout_capture` | the production pattern: memory ∝ `N` instead of `N·(saves+1)` (≈ 500× here), the crossing resolved to `Δt`, and the fact that the run does **not** stop at freeze-out. Falls back to the CPU without CUDA |
+| `01_uniform_bath.jl` | a box at fixed `T` without flow, all quarks at one initial momentum | ⟨p²⟩ relaxes to the Jüttner value, the ℓ=1 current decays at `(K₂/K₃)η_D`, the MSD slope is `2·d·D_s`, and the final `\|p\|` histogram follows the Jüttner. All of these have a closed form |
+| `02_bjorken_fireball.jl` | a cooling, radially expanding medium, particles sampled from a FONLL-shaped density, `DsT_linear`, freeze-out read off the snapshots | the effect of the radial flow on the `p_T` spectrum and the freeze-out/initial ratio. From snapshots the freeze-out time is resolved to the save interval |
+| `03_four_limits.jl` | Langevin, RTA, `DsT = 0`, `DsT → 0⁺` and `collision_mode = :none` on one background | three different weak-coupling limits. `DsT = 0` is comoving (`p = m·γ·v`, no thermal width), `DsT → 0⁺` is thermal comoving (`⟨p_x⟩` 23 % higher in this setup), and `:none` is free streaming |
+| `04_pz_and_rapidity.jl` | `momentum_dimensions = 3`, both `pz_init` modes, the Bjorken redshift, `track_eta_s` | row 3 is `p_z* = m_T sinh(y − η_s)`, how fast the two initialisations converge, and the kernel `P(K)` in `dN/dy = ρ(η_s) ⊛ P(K)` |
+| `05_gpu_freezeout.jl` | the GPU path with `freezeout_capture` | the memory scales with `N` (≈ 500× less than the full history here) and the crossing is resolved to `Δt`. The run does not stop at freeze-out. Without CUDA it runs on the CPU |
 
-## Things worth taking from them
+## Notes for your own runs
 
-- **`p_init` is a local-rest-frame momentum.** The engine applies the `t0` lab boost itself. On a
-  flowing background that is a factor of `γ(1 + v·…)`, not a detail.
-- **`dimensions` sets the positions, `momentum_dimensions` the momenta.** A 2-D momentum run relaxes
-  to the 2-D Jüttner, whose ℓ=1 rate differs from the 3-D `K₂/K₃·η_D` by 5–12 % over `z = 3.5–10` —
-  and the hydro coefficients are matched in the 3-D theory. `momentum_dimensions = 3` with
-  `dimensions = 2` is the combination that removes that offset.
-- **One transport coefficient, not two.** `D_sT` fixes `τ_drag = m·D_sT/T²`, and `τ_n = τ_drag·K₃/K₂`
-  is *derived*. Building the drag from `tau_n_main3` instead applies `K₃/K₂` once too often and
-  inflates the realised `D_s` by 1.26–1.74×.
-- **`proper_time_kicks = true` on any flowing background.** The undilated lab-`Δt` kick makes the
-  stationary state `f_J/(γ(1+v·v_r))` instead of the boosted Jüttner, i.e. a spurious inward
-  diffusion current. It defaults to `false` only so that older products stay bit-identical.
-- **The step size.** `η_DΔt ≈ 0.01` costs ≈ 0.1 % on `⟨p²⟩` (the pre-point relativistic drag is
-  O(ηΔt)); production runs at `η_DΔt ≈ 3·10⁻³`. `bench/bench_accuracy.jl` turns a required accuracy
-  into a required `Δt`.
+- `p_init` is a local-rest-frame momentum. The engine applies the lab boost at `t0`, which matters on a
+  flowing background.
+- `dimensions` sets the positions and `momentum_dimensions` the momenta. A run with 2-D momenta relaxes
+  to the 2-D Jüttner, whose ℓ=1 rate differs from the 3-D `K₂/K₃·η_D` by 5–12 % over `z = 3.5–10`. The
+  hydrodynamic coefficients are the 3-D ones, so use `dimensions = 2` with `momentum_dimensions = 3`.
+- `D_sT` is the only transport coefficient. It fixes `τ_drag = m·D_sT/T²`, and `τ_n = τ_drag·K₃/K₂`
+  follows. Building the drag from `tau_n_main3` makes `D_s` too large by 1.26–1.74×.
+- Set `proper_time_kicks = true` on a flowing background. With kicks over the lab step `Δt` the
+  stationary state is `f_J/(γ(1+v·v_r))` instead of the boosted Jüttner, which is a spurious inward
+  diffusion current. The default is `false` so that older outputs reproduce.
+- `η_DΔt ≈ 0.01` costs ≈ 0.1 % on `⟨p²⟩`, because the relativistic drag is evaluated at the start of the
+  step. `bench/bench_accuracy.jl` gives the step size for a required accuracy.
 
-## The benchmarks these examples lean on
+## Related benchmarks
 
-`bench/bench_semianalytic.jl` checks the engine against closed forms with plots — the
-Uhlenbeck–Ornstein phase-space covariance including the `σ_xp` cross-correlation, the exact BGK
-moment law at four step sizes, free streaming with the Bjorken redshift, the equilibrium *shape* by
-KS, and the comoving blast wave per particle. `bench/bench_physics_gates.jl` is the pass/fail
-version of the same idea in physical units; `bench/bench_accuracy.jl` is the `Δt` budget.
+`bench/bench_semianalytic.jl` compares the engine with closed forms and plots the result.
+`bench/bench_physics_gates.jl` is a pass/fail suite in physical units, and `bench/bench_accuracy.jl`
+measures the error as a function of `Δt`.

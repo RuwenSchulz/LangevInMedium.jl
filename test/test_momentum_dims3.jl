@@ -1,28 +1,23 @@
-# ==============================================================================================
-# test_momentum_dims3.jl — a 2-D transverse plane carrying three momentum components.
+# test_momentum_dims3.jl: a 2-D transverse plane carrying three momentum components.
 #
-# What is at stake. The hydrodynamic side matches τ_n = D_s z K₃/K₂ in the 3-D Jüttner measure;
-# an engine evolving two momentum components relaxes to the 2-D Jüttner, whose first-moment
-# relaxation rate λ₁ η_D differs from K₂/K₃ η_D by 5–12 % over z = 3.5–10. `momentum_dimensions = 3`
-# is supposed to remove that offset. These gates establish, with the shipped kernels:
+# The hydrodynamic side matches τ_n = D_s z K₃/K₂ in the 3-D Jüttner measure. An engine with two momentum
+# components relaxes to the 2-D Jüttner, whose first-moment rate λ₁η_D differs from K₂/K₃ η_D by 5–12 % over
+# z = 3.5–10. `momentum_dimensions = 3` removes that offset.
 #
-#   (Q) the identity λ₁(3D) ≡ ⟨(M/E)p²⟩/⟨p²⟩ = K₂/K₃ by quadrature, and that λ₁(2D) is not it;
-#   (S) the initial p_z draw is the exact thermal conditional (isotropy against a 3-D Jüttner);
-#   (E) the 3-D run equilibrates to the 3-D Jüttner (⟨p²⟩ and the ensemble λ₁ = K₂/K₃), while the
-#       2-D run — same engine, same drag — gives λ₁(2D): the offset is the dimension, nothing else;
-#   (D) the ℓ=1 current of a boosted Jüttner decays at λ₁ η_D — the rate the hydro τ_n encodes;
-#   (R) the Bjorken redshift telescopes exactly: ⟨p_z²⟩(τ) = ⟨p_z²⟩(τ₀)(τ₀/τ)² under free streaming;
-#   (M) the spatial diffusion coefficient measured from the particles' own MSD is the D_s handed in
-#       (the physical-units test that the drag convention cannot fake);
-#   (G) the GPU path agrees with the CPU path on (E) and (M).
+#   (Q) λ₁(3D) = ⟨(M/E)p²⟩/⟨p²⟩ = K₂/K₃ by quadrature, and λ₁(2D) differs
+#   (S) the initial p_z draw is the thermal conditional (isotropy against a 3-D Jüttner)
+#   (E) the 3-D run equilibrates to the 3-D Jüttner and the 2-D run to the 2-D one, with the same drag
+#   (D) the ℓ=1 current of a boosted Jüttner decays at λ₁η_D, the rate in the hydrodynamic τ_n
+#   (R) the Bjorken redshift telescopes, ⟨p_z²⟩(τ) = ⟨p_z²⟩(τ₀)(τ₀/τ)², under free streaming
+#   (M) D_s from the mean-square displacement is the D_s handed in
+#   (G) the GPU agrees with the CPU on (E) and (R)
 #
-#   julia --project=Julia Julia/LangevInMedium.jl/test/test_momentum_dims3.jl
-# ==============================================================================================
+#   julia --project=. test/test_momentum_dims3.jl
 using Test, Random, Statistics, LinearAlgebra, QuadGK, Bessels, LangevInMedium
 const U = LangevInMedium.Utils
-const HBARC = GevInvTofm            # the package's ħc — the engine and the reference must agree on it
+const HBARC = GevInvTofm            # the package's ħc
 
-# ── reference quantities by quadrature ───────────────────────────────────────────────────────────
+# --- reference quantities by quadrature ---
 "⟨g(p)⟩ in the d-dimensional Jüttner at (M,T): measure p^(d-1) e^{-E/T}."
 function jmean(g, M, T, d)
     w(p) = p^(d - 1) * exp(-(sqrt(p^2 + M^2) - M) / T)
@@ -51,10 +46,9 @@ function juttner_sample(rng, M, T, d, N)
     P
 end
 
-# ── the static box through the PUBLIC entry point (the real kernels, all of them) ───────────────
+# --- the static box through the public entry point ---
 """
-Uniform bath at T, zero flow, particles handed in via x_init/p_init (so the engine's only freedom
-is the dynamics). Returns (times, mom_hist, pos_hist).
+Uniform bath at T without flow, particles handed in via x_init/p_init. Returns (times, mom_hist, pos_hist).
 """
 function box_run(backend; M, T, DsT, N, dt, tfinal, save, x0, p0, pdim, t0 = 0.0,
                  redshift = false, momentum_langevin = true, collision_mode = :langevin, seed = 1)
@@ -77,7 +71,7 @@ function est(mom, M)
      jx = mean(view(mom, 1, :)), jxw = mean((M ./ E) .* view(mom, 1, :)))
 end
 
-const M_, T_ = 1.5, 0.30          # z = 5: λ₁(2D)/λ₁(3D) = 1.09, a clean 9 % to see
+const M_, T_ = 1.5, 0.30          # z = 5: λ₁(2D)/λ₁(3D) = 1.09
 const DST_ = 0.11634
 const ETA_ = (T_^2 / (M_ * DST_)) / HBARC     # fm⁻¹, the Einstein drag the kernel builds
 const DS_FM = (DST_ / T_) * HBARC             # D_s = D_sT/T [GeV⁻¹] → fm (×ħc)
@@ -89,7 +83,7 @@ const DS_FM = (DST_ / T_) * HBARC             # D_s = D_sT/T [GeV⁻¹] → fm (
             T = M_ / z
             @test isapprox(lam1(M_, T, 3), K2K3(z); rtol = 1e-9)
             ratio = lam1(M_, T, 2) / lam1(M_, T, 3)
-            @test 1.04 < ratio < 1.13          # the 5–12 % the paper is about
+            @test 1.04 < ratio < 1.13          # 5–12 %
         end
         println("  (Q) λ₁(2D)/λ₁(3D) at z=3.48,5,7,9.62: ",
                 join([string(round(lam1(M_, M_ / z, 2) / lam1(M_, M_ / z, 3); digits = 4)) for z in (3.48, 5.0, 7.0, 9.62)], ", "))
@@ -111,7 +105,7 @@ const DS_FM = (DST_ / T_) * HBARC             # D_s = D_sT/T [GeV⁻¹] → fm (
         P  = U.append_thermal_pz(P3[1:2, :], x, M_, r -> T_; rng = rng)
         @test isapprox(mean(P[3, :] .^ 2), mean(P3[1, :] .^ 2); rtol = 0.02)
         @test isapprox(mean(P[3, :] .^ 2), mean(P[1, :] .^ 2); rtol = 0.02)
-        # antithetic mirroring is exact
+        # antithetic mirroring
         Pa = U.append_thermal_pz(P3[1:2, 1:1000], x[:, 1:1000], M_, r -> T_; antithetic = true, rng = rng)
         @test all(Pa[3, 2:2:end] .== -Pa[3, 1:2:end-1])
     end
@@ -133,7 +127,7 @@ const DS_FM = (DST_ / T_) * HBARC             # D_s = D_sT/T [GeV⁻¹] → fm (
         @test isapprox(e2.p2, p2eq(M_, T_, 2); rtol = 0.015)
         @test isapprox(e3.lam, K2K3(M_ / T_); rtol = 0.005)         # ensemble λ₁ = K₂/K₃
         @test isapprox(e2.lam, lam1(M_, T_, 2); rtol = 0.005)       # ensemble λ₁ = λ₁(2D)
-        @test e2.lam / e3.lam > 1.06                                # and they differ, by the 9 %
+        @test e2.lam / e3.lam > 1.06                                # they differ by 9 %
         # isotropy of the 3-D run, p_z included
         @test isapprox(mean(m3[end][3, :] .^ 2), mean(m3[end][1, :] .^ 2); rtol = 0.02)
         println("  (E) ⟨p²⟩ 3D ", round(e3.p2; digits = 4), " (ref ", round(p2eq(M_, T_, 3); digits = 4),
@@ -143,10 +137,8 @@ const DS_FM = (DST_ / T_) * HBARC             # D_s = D_sT/T [GeV⁻¹] → fm (
     end
 
     @testset "(D) ℓ=1 decay of a boosted Jüttner: rate = λ₁ η_D, 3-D vs 2-D" begin
-        # exact boosted Jüttner: sample in the rest frame, Lorentz-boost every particle by v along x.
-        # f(p) is a scalar and the particles are the same set, so this IS f = exp(−u·p/T).
-        # v small: the reference λ₁ is linear response (δf ∝ p_x f_eq); v=0.15 already shifts the
-        # ensemble ratio by 1.5 % through the O(v²) shape, so the gate works at v=0.05.
+        # Boosted Jüttner: sample in the rest frame and boost every particle by v along x. The reference λ₁ is
+        # linear response, so v is small. At v = 0.15 the O(v²) shape already shifts the ratio by 1.5 %.
         v = 0.05; γ = 1 / sqrt(1 - v^2); N_D = 400_000
         rates = Dict{Int,Float64}(); refs = Dict{Int,Float64}()
         for d in (3, 2)
@@ -157,29 +149,22 @@ const DS_FM = (DST_ / T_) * HBARC             # D_s = D_sT/T [GeV⁻¹] → fm (
             tt, mm, _ = box_run(CPUBackend(); M = M_, T = T_, DsT = DST_, N = N_D, dt = 1e-3,
                                 tfinal = 0.30, save = 0.05, x0 = zeros(2, N_D), p0 = P, pdim = d, seed = 5 + d)
             jx = [est(m, M_).jx for m in mm]; tt = collect(tt)
-            # exact moment equation d⟨p_x⟩/dt = −η_D⟨(M/E)p_x⟩ ⇒ the instantaneous rate on the ensemble
+            # moment equation d⟨p_x⟩/dt = −η_D⟨(M/E)p_x⟩, which gives the instantaneous rate of the ensemble
             r_inst = ETA_ * est(mm[1], M_).jxw / est(mm[1], M_).jx
-            # and the measured slope of ln⟨p_x⟩ over the window (η_D·t ≤ 0.8)
+            # and the slope of ln⟨p_x⟩ over the window (η_D·t ≤ 0.8)
             A = hcat(ones(length(tt)), tt); c = A \ log.(jx)
             rates[d] = -c[2]; refs[d] = (d == 3 ? K2K3(M_ / T_) : lam1(M_, T_, d)) * ETA_
-            @test isapprox(r_inst, refs[d]; rtol = 0.012)     # the IC realises the mode shape
-            @test isapprox(rates[d], refs[d]; rtol = 0.04)    # the engine decays it at that rate
+            @test isapprox(r_inst, refs[d]; rtol = 0.012)     # the initial state has the mode shape
+            @test isapprox(rates[d], refs[d]; rtol = 0.04)    # and decays at that rate
         end
-        @test rates[2] / rates[3] > 1.05                          # the dimension offset is dynamical
+        @test rates[2] / rates[3] > 1.05                          # the offset shows in the dynamics
         println("  (D) ℓ=1 rate/η_D  3D ", round(rates[3] / ETA_; digits = 4), " (K₂/K₃ ", round(K2K3(M_ / T_); digits = 4),
                 ")   2D ", round(rates[2] / ETA_; digits = 4), " (λ₁(2D) ", round(lam1(M_, T_, 2); digits = 4), ")")
     end
 
-    @testset "(R) Bjorken redshift telescopes exactly under free streaming" begin
-        # Migrated 2026-09-02 (LangevInMedium 0.2.3), and the migration is the point of the fix.
-        # This block used `momentum_langevin = false` to freeze the transverse rows so that p_z
-        # evolved only by the redshift. That worked by accident: the glue kernel wrote rows 1–2 and
-        # left row 3 alone — which was the defect (a particle glued to a moving fluid kept a p_z*
-        # it should not have, and streamed −7.10 % too slow; this box has zero flow, so the gate
-        # could not see it). The glue kernel now zeroes every row beyond the spatial ones, so
-        # `momentum_langevin = false` correctly sets p_z* = 0 and can no longer be used this way.
-        # `collision_mode = :none` is the honest tool and always was: it IS free streaming, and
-        # under it p_z evolves only by the redshift, so ∏ τ_a/τ_b = τ₀/τ to machine precision.
+    @testset "(R) the Bjorken redshift telescopes under free streaming" begin
+        # Under collision_mode = :none p_z changes only through the redshift, so ∏ τ_a/τ_b = τ₀/τ to rounding.
+        # momentum_langevin = false would not do, since it sets p_z* = 0.
         N_R = 20_000; t0 = 0.4; tf = 2.0; dt = 1e-3
         P = hcat([vcat(0.3 .* randn(2), 0.5 .* randn(1)) for _ in 1:N_R]...)
         tt, mm, _ = box_run(CPUBackend(); M = M_, T = T_, DsT = DST_, N = N_R, dt = dt, tfinal = tf,
@@ -188,7 +173,7 @@ const DS_FM = (DST_ / T_) * HBARC             # D_s = D_sT/T [GeV⁻¹] → fm (
         for (k, τ) in enumerate(tt)
             @test isapprox(mean(mm[k][3, :] .^ 2), mean(P[3, :] .^ 2) * (t0 / τ)^2; rtol = 1e-9)
         end
-        # and the contract refuses the meaningless combinations
+        # refused combinations
         @test_throws ErrorException U.check_momentum_dims(2, 3, false, true, 0.0)
         @test_throws ErrorException U.check_momentum_dims(2, 4, false, false, 0.4)
         @test_throws ErrorException U.check_momentum_dims(3, 2, false, false, 0.4)
@@ -196,7 +181,7 @@ const DS_FM = (DST_ / T_) * HBARC             # D_s = D_sT/T [GeV⁻¹] → fm (
 
     @testset "(M) spatial diffusion: MSD slope = 4 D_s (3-D momenta, 2-D plane)" begin
         N_M = 100_000; tf = 8.0
-        P = juttner_sample(MersenneTwister(3), M_, T_, 3, N_M)     # start IN equilibrium
+        P = juttner_sample(MersenneTwister(3), M_, T_, 3, N_M)     # start in equilibrium
         tt, _, xx = box_run(CPUBackend(); M = M_, T = T_, DsT = DST_, N = N_M, dt = 2e-3, tfinal = tf,
                             save = 0.5, x0 = 50.0 .* ones(2, N_M), p0 = P, pdim = 3, seed = 9)
         msd = [mean(sum(abs2, x .- xx[1]; dims = 1)) for x in xx]; tt = collect(tt)
@@ -215,7 +200,7 @@ const DS_FM = (DST_ / T_) * HBARC             # D_s = D_sT/T [GeV⁻¹] → fm (
             false
         end
         if !cuda_ok
-            @warn "CUDA not functional — GPU agreement gate skipped"
+            @warn "CUDA not functional: the GPU agreement gate is skipped"
         else
             tg, mg, xg = Base.invokelatest(box_run, GPUBackend(); M = M_, T = T_, DsT = DST_, N = N_E, dt = dt_E,
                                            tfinal = tfin_E, save = 0.5, x0 = x0, p0 = p0_3, pdim = 3)

@@ -1,34 +1,26 @@
 #=
-   test_flow_direction2d.jl — the flow direction on a 2-D (x, y, τ) background (2026-09-24).
+   test_flow_direction2d.jl: the flow direction on a 2-D (x, y, τ) background.
 
-   The defects this pins. Two kernels took the flow to point along r̂. On a radial (r, τ) table that
-   is exact, so no gate built on one could see it; on a 2-D background the flow points along its own
-   direction û = (v^x, v^y)/|v|, which departs from r̂ by a median 22° (p90 105°) on the Pb+Pb 20–30 %
-   event and 12° on the O+O average, in cells above T_fo weighted by the charm density.
+   On a radial table the flow points along r̂. On a 2-D table it points along û = (v^x, v^y)/|v|, and the
+   kernels must use û. Two places read the direction.
 
-     1. `proper_time_kicks` dilated the kick by 1/(γ(1 + |v|·k·r̂/E*)) instead of 1/(γ(1 + v⃗·k⃗/E*)),
-        at all four sites (CPU and GPU, OU and RTA). Measured before the fix on an azimuthal flow,
-        |v| = 0.5, T = 0.3 GeV: ⟨p·û⟩ 1.1763 against the boosted Jüttner's 1.3529 (the correction
-        lost entirely: the kicks-off value is 1.1750), and a spurious outward ⟨p·r̂⟩ = +0.149 GeV.
-     2. The GPU cold-comoving kernel (literal DsT == 0) wrote m·γ·v along (x/r, y/r); the CPU wrote it
-        along û. Measured before the fix on a uniform x-flow: GPU ⟨p_x⟩ = −0.0009 against 0.86603.
+     1. `proper_time_kicks` dilates the kick by 1/(γ(1 + v⃗·k⃗/E*)), on the CPU and the GPU, for OU and RTA.
+     2. The cold-comoving kernel (DsT == 0) sets p = m·γ·v along the flow.
 
-   Both fixes touch only the 2-D-background branch: the radial path is textually unchanged and its
-   outputs are bit-identical (regression corpus and a 21-hash CPU+GPU harness over the production
-   switches, 2026-09-24).
+   An azimuthal flow separates û from r̂. With r̂ in place of û, ⟨p·û⟩ comes out 13 % too low and a spurious
+   ⟨p·r̂⟩ = +0.149 GeV appears at |v| = 0.5, T = 0.3 GeV.
 
-   Gates:  F1  cold comoving on a uniform x-flow: every particle carries p = m·γ·v·x̂ (the engine's
-               regularised γ), on the CPU and on the GPU, per particle to 1e-12
-           F2  proper_time_kicks, OU: an azimuthal flow reaches the boosted-Jüttner ⟨p·û⟩ as a radial
-               flow of the same |v| does, and its ⟨p·r̂⟩ vanishes (CPU; GPU when available)
+   Gates:  F1  cold comoving on a uniform x-flow: every particle carries p = m·γ·v·x̂ (with the engine's
+               regularised γ) to 1e-12, on the CPU and on the GPU
+           F2  proper_time_kicks with OU: an azimuthal flow reaches the boosted-Jüttner ⟨p·û⟩, as a radial
+               flow of the same |v| does, and its ⟨p·r̂⟩ vanishes
            F3  the same for collision_mode = :rta
 
-   Run: julia --project=Julia Julia/LangevInMedium.jl/test/test_flow_direction2d.jl
+   Run: julia --project=. test/test_flow_direction2d.jl
 =#
-import Pkg; Pkg.activate(normpath(joinpath(@__DIR__, "..", "..")); io = devnull)
 using Test, Printf, Random, Statistics
 
-# CUDA is optional: the GPU halves below are skipped without a device, and say so.
+# CUDA is optional. The GPU halves are skipped without a device.
 const HAVE_CUDA_FD = try
     @eval using CUDA
     Base.invokelatest(() -> CUDA.functional())
@@ -40,7 +32,7 @@ using LangevInMedium
 const M_FD  = 1.5
 const T_FD  = 0.3
 const V_FD  = 0.5
-const R0_FD = 12.0            # start far from the axis: the flow's curvature/divergence ~ v/r is small
+const R0_FD = 12.0            # far from the axis, where the flow gradient ~ v/r is small
 
 "Uniform T; the flow is `:radial` (v r̂), `:azimuthal` (v φ̂) or `:uniform_x` (v x̂), |v| = V_FD."
 function box_fd(flow::Symbol; L = 24.0, nx = 161)
@@ -102,11 +94,11 @@ end
 @testset "flow direction on a 2-D background" begin
     W = boosted_juttner_along()
 
-    @testset "F1 cold comoving imprints m·γ·v along the FLOW, not along r̂" begin
+    @testset "F1 cold comoving sets m·γ·v along the flow" begin
         xs, ys, ts, Tg, vx, vy = box_fd(:uniform_x)
         pxe = M_FD * V_FD / sqrt(1 - V_FD^2 + 1e-10)           # the kernels' regularised γ
         backends = HAVE_CUDA_FD ? (CPUBackend(), GPUBackend()) : (CPUBackend(),)
-        HAVE_CUDA_FD || @info "F1: no CUDA device — GPU half skipped"
+        HAVE_CUDA_FD || @info "F1: no CUDA device, GPU half skipped"
         for bk in backends
             Random.seed!(5); N = 5_000
             φ = 2π .* rand(N); pos = vcat((5 .* cos.(φ))', (5 .* sin.(φ))'); mom = 0.3 .* randn(3, N)
@@ -125,16 +117,15 @@ end
     for (gate, mode) in (("F2", :langevin), ("F3", :rta))
         @testset "$gate proper_time_kicks ($mode): azimuthal flow = radial flow = boosted Jüttner" begin
             backends = HAVE_CUDA_FD ? ((CPUBackend(), 40_000), (GPUBackend(), 200_000)) : ((CPUBackend(), 40_000),)
-            HAVE_CUDA_FD || @info "$gate: no CUDA device — GPU half skipped"
+            HAVE_CUDA_FD || @info "$gate: no CUDA device, GPU half skipped"
             for (bk, N) in backends
                 rad = stationary_fd(bk, :radial; mode = mode, N = N)
                 azi = stationary_fd(bk, :azimuthal; mode = mode, N = N)
                 @printf("  %s %-10s ⟨p·û⟩ radial %.4f ± %.4f (%+.2f %%)  azimuthal %.4f ± %.4f (%+.2f %%)  azimuthal ⟨p·r̂⟩ %+.4f ± %.4f   [W = %.4f]\n",
                         gate, nameof(typeof(bk)), rad.along, rad.se_along, 100 * (rad.along / W - 1),
                         azi.along, azi.se_along, 100 * (azi.along / W - 1), azi.outward, azi.se_out, W)
-                # The defect put the azimuthal case at −13 % with ⟨p·r̂⟩ = +0.149; the gradient
-                # corrections of these two geometries are O(1 %) and differ, so 3 % separates the
-                # two cleanly without asserting a precision the setup does not have.
+                # With r̂ for the flow direction the azimuthal case sits at −13 % with ⟨p·r̂⟩ = +0.149. The
+                # gradient corrections of the two geometries are O(1 %), so 3 % separates the two.
                 @test abs(azi.along / W - 1) < 0.03
                 @test abs(rad.along / W - 1) < 0.03
                 @test abs(azi.outward) < 0.03

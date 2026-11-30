@@ -1,18 +1,15 @@
 #!/usr/bin/env julia
-# ==============================================================================================
-# 02 — a heavy-ion run: cooling fireball, FONLL initial condition, freeze-out spectrum
+# 02: a heavy-ion run with a cooling medium, a FONLL-shaped initial condition and a freeze-out
+# spectrum
 #
-# The production shape of a real run, with a synthetic background so it needs no hydro output. What
-# it demonstrates:
-#   · handing the engine a tabulated `T(r, τ)`, `v(r, τ)` and an initial phase-space density,
-#     and letting IT sample the particles (the path every driver in the tree takes);
-#   · the temperature-dependent D_sT prescriptions;
-#   · reading a freeze-out spectrum off the histories, and what "freeze-out" costs you if you do
-#     it from snapshots rather than on the fly (example 05 shows the GPU's on-the-fly latch);
-#   · the radial flow picking the spectrum up — the physics the whole apparatus exists for.
+# The background is synthetic, so no hydro output is needed. The example shows
+#   · how to pass a tabulated T(r, τ), v(r, τ) and an initial phase-space density from which the
+#     engine samples the particles,
+#   · the temperature-dependent D_sT prescriptions,
+#   · how to read a freeze-out spectrum off the snapshots (example 05 does it on the fly on the GPU),
+#   · how the radial flow changes the p_T spectrum.
 #
-#   julia --project=Julia Julia/LangevInMedium.jl/examples/02_bjorken_fireball.jl
-# ==============================================================================================
+#   julia --project=. examples/02_bjorken_fireball.jl
 include(joinpath(@__DIR__, "example_common.jl"))
 
 const M   = 1.5
@@ -27,31 +24,29 @@ xg, tg, Tf, Vf = bjorken_fireball(; τ0 = τ0, τf = τf)
 @printf("            T(0, τ₀) = %.3f GeV → T(0, τ_f) = %.3f GeV,  v_max = %.2f c\n",
         Tf[1, 1], Tf[1, end], maximum(Vf))
 
-# ── the initial condition, on grids the sampler can integrate ──────────────────────────────────
-# The engine samples `N_particles` from `density[p_index, r_index]` on `(r_grid, p_grid)`:
-# positions by inverse CDF of `P(r) ∝ r·n(r)` (or by rejection in the disc, see below), momenta
-# from the conditional `P(p|r) ∝ p·f(r, p)` at the nearest tabulated r, with isotropic azimuth.
-# Both quadratures are trapezoids on the nodes you hand it (0.2.3). A uniform grid is what every
-# driver builds and what the resolution below assumes: np = 300 over [0, 10] costs ≈ 0.1 % on the
-# sampled ⟨p_T⟩; np = 100 would cost ≈ 3 %.
+# --- initial condition ---
+# The engine samples `N_particles` from `density[p_index, r_index]` on `(r_grid, p_grid)`. Positions
+# come from the inverse CDF of P(r) ∝ r·n(r) (or from rejection in the disc, see below) and momenta
+# from the conditional P(p|r) ∝ p·f(r, p) at the nearest tabulated r, with isotropic azimuth. Both
+# integrals are trapezoids on the grid nodes. With np = 300 over [0, 10] the sampled ⟨p_T⟩ is good
+# to ≈ 0.1 %.
 r_grid = collect(range(0.0, 20.0; length = 150))
 p_grid = collect(range(0.0, 10.0; length = 300))
 density = fonll_density(r_grid, p_grid; σ = 3.0)
 
-# `cartesian_spatial_sampling = true` rejection-samples (x, y) in the disc against n(r) — no r → 0
-# grid artefact, but the acceptance is the fireball's area fraction of the disc (a few % for a
-# narrow profile in a 20 fm disc), and it is host-side and serial. `false` is the polar inverse CDF.
+# `cartesian_spatial_sampling = true` rejection-samples (x, y) in the disc against n(r). It has no
+# r → 0 grid artefact, but its acceptance is the area fraction of the profile in the disc (a few %
+# for a narrow profile in a 20 fm disc) and it runs serially on the host. `false` is the polar
+# inverse CDF.
 CART = false
 
-# ── the run ────────────────────────────────────────────────────────────────────────────────────
-# `DsT_linear` makes D_sT(T) = slope·max(T, Tfo) + offset — the lattice-QCD-shaped law. The
-# alternative prescriptions are a constant D_sT (the default) and `DsT_quad` (D_sT ∝ T², i.e. a
-# T-independent drag time, the one member of the family for which the non-relativistic solvable
-# class closes on an inhomogeneous T(r)).
+# --- the run ---
+# `DsT_linear` sets D_sT(T) = slope·max(T, Tfo) + offset. The default is a constant D_sT. `DsT_quad`
+# sets D_sT ∝ T², which makes the drag time independent of T.
 Random.seed!(2)
 t, mom, pos = simulate_ensemble_bulk(CPUBackend(), r_grid, p_grid, density, Tf, Vf, (xg, tg);
     N_particles   = N,
-    Δt            = 5e-3,          # η_DΔt ≈ 0.01 at T = 0.3; see example 01 for what that costs
+    Δt            = 5e-3,          # η_DΔt ≈ 0.01 at T = 0.3
     initial_time  = τ0,
     final_time    = τf,
     save_interval = 0.4,
@@ -59,23 +54,23 @@ t, mom, pos = simulate_ensemble_bulk(CPUBackend(), r_grid, p_grid, density, Tf, 
     DsT           = DST,
     DsT_linear    = true, DsT_slope = 1.765, DsT_offset = -0.159, Tfo = TFO,
     dimensions    = 2,
-    momentum_dimensions = 3,       # 3-D momenta on the 2-D plane (example 01 explains why)
-    bjorken_redshift = true,       # dp_z/dτ = −p_z/τ: the longitudinal work a 2-D run omits
-    proper_time_kicks = true,      # kick per the particle's proper time, not the lab step
+    momentum_dimensions = 3,       # 3-D momenta on the 2-D plane, see example 01
+    bjorken_redshift = true,       # dp_z/dτ = −p_z/τ between kicks
+    proper_time_kicks = true,      # kick per the particle's proper time
     cartesian_spatial_sampling = CART,
     reflecting_boundary = false)
 t = collect(t)
 
-# ── why proper_time_kicks matters on a FLOWING background ──────────────────────────────────────
-# With the undilated lab-Δt kick the stationary state on a flowing background is f_J/(γ(1+v·v_r))
-# rather than the boosted Jüttner, which shows up as a spurious inward diffusion current
-# ν^r/n ≈ −γv⟨v_r²⟩. `proper_time_kicks = true` runs the OU attenuation over Δt* = Δt·E*/E_lab.
-# It defaults to false so that pre-2026-08 products stay bit-identical; new work should set it.
+# --- proper_time_kicks on a flowing background ---
+# If the kick acts over the lab step Δt, the stationary state on a flowing background is
+# f_J/(γ(1+v·v_r)) instead of the boosted Jüttner, which is a spurious inward diffusion current
+# ν^r/n ≈ −γv⟨v_r²⟩. `proper_time_kicks = true` applies the OU step over Δt* = Δt·E*/E_lab. The
+# default is false so that older outputs reproduce. Set it to true in new runs.
 
-# ── freeze-out from the snapshots ──────────────────────────────────────────────────────────────
-# The honest version: a particle freezes out the first time its local T drops below Tfo. Reading
-# that off snapshots resolves it to the SAVE cadence (0.4 fm here), not to Δt. Example 05 uses the
-# GPU's on-the-fly latch, which resolves it to Δt and stores only N-length arrays.
+# --- freeze-out from the snapshots ---
+# A particle freezes out the first time its local T drops below Tfo. Read off the snapshots, the
+# crossing time is resolved to the save interval (0.4 fm here). The GPU capture of example 05
+# resolves it to Δt and stores only N-length arrays.
 Tof(r, τ) = LangevInMedium.KernelsCPU.interpolate_2d_cpu(xg, tg, Tf, r, τ)
 frozen = falses(N); pT_fo = zeros(N); τ_fo = zeros(N); r_fo = zeros(N)
 for k in eachindex(t), i in 1:N
@@ -97,7 +92,7 @@ pT_init = vec(sqrt.(sum(abs2, view(mom[1], 1:2, :); dims = 1)))
 @printf("⟨p_T²⟩: initial %.4f      →  freeze-out %.4f\n",
         mean(pT_init .^ 2), mean(pT_fo[frozen] .^ 2))
 
-# a nuclear-modification-shaped ratio: freeze-out over initial, same particles
+# ratio of the freeze-out to the initial spectrum, same particles
 edges = range(0.0, 6.0; length = 31)
 c, h_i = hist(pT_init, edges); _, h_f = hist(pT_fo[frozen], edges)
 println("\n  p_T [GeV]   spectrum ratio (freeze-out / initial)")

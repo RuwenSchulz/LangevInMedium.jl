@@ -1,22 +1,13 @@
-# ==============================================================================================
-# test_gpu_only_paths.jl — the two GPU-only features that production uses and nothing tested
-# (2026-08-31 audit).
+# test_gpu_only_paths.jl: two GPU-only features.
 #
-#   `freezeout_capture`  — 48 uses across Julia/Projects/. It replaces the trajectory history with
-#                          a per-particle latch of the T = Tfo crossing, and every Cooper–Frye
-#                          spectrum in the programme is built from what it books. Zero tests.
-#   `integrator_mode=1`  — 20 uses. The README claims it "removes the O(ε) term" of the pre-point
-#                          relativistic drag. Nothing checked that it does anything at all.
+#   `freezeout_capture`    latches each particle at its T = Tfo crossing in place of the history
+#   `integrator_mode = 1`  drift-midpoint drag
 #
-# The trick that makes freeze-out testable. Give the background a temperature that depends only on
-# τ. Then the crossing time is the same for every particle no matter where it is or how it moves,
-# and it can be computed on the host to machine precision from the same interpolated field the
-# kernel reads — so `fo_tau` has an exact reference rather than a statistical one. Because the
-# kernel sees a bilinearly interpolated T, that reference is the crossing of the piecewise-linear
-# T, which is what `freezeout_interp = true` claims to find exactly.
+# The background temperature depends on τ only. Every particle then crosses at the same time, which follows
+# to machine precision from the same interpolated field the kernel reads. It is the crossing of the
+# piecewise-linear T, which `freezeout_interp = true` should find.
 #
-#   julia --project=Julia Julia/LangevInMedium.jl/test/test_gpu_only_paths.jl
-# ==============================================================================================
+#   julia --project=. test/test_gpu_only_paths.jl
 ENV["LIM_QUIET"] = "1"
 using Test, Random, Statistics, LinearAlgebra
 
@@ -29,21 +20,20 @@ end
 using LangevInMedium
 
 if !HAVE_CUDA
-    @warn "CUDA not functional — the GPU-only paths (freezeout_capture, integrator_mode=1) are NOT covered"
+    @warn "CUDA not functional: the GPU-only paths (freezeout_capture, integrator_mode = 1) are not covered"
 else
     const KC = LangevInMedium.KernelsCPU
     const M, NP = 1.5, 100_000
 
-    # T(τ) alone: Bjorken cooling, no radial dependence ⇒ one crossing time for the whole ensemble
+    # Bjorken cooling without radial dependence: one crossing time for the whole ensemble
     const TAU0, TFO = 0.6, 0.155
     const XGF = collect(0.0:0.5:60.0)
     const TGF = collect(TAU0:0.05:12.0)
-    # T₀ = 0.30 so that the Bjorken law crosses Tfo at τ_c ≈ 4.35 fm, comfortably inside the table
-    # (0.45 would cross at 14.7 fm, past its end).
+    # T₀ = 0.30 puts the crossing at τ_c ≈ 4.35 fm, inside the table.
     const TFF = [0.30*(TAU0/τ)^(1/3) for r in XGF, τ in TGF]
     const VFF = zeros(length(XGF), length(TGF))
 
-    "Crossing of the PIECEWISE-LINEAR interpolated T — the field the kernel actually sees."
+    "Crossing of the piecewise-linear interpolated T, the field the kernel sees."
     function tau_cross(Tfo)
         f(τ) = KC.interpolate_2d_cpu(XGF, TGF, TFF, 0.0, τ) - Tfo
         lo, hi = TAU0, last(TGF)
@@ -66,7 +56,7 @@ else
             Tfo = Tfo, freezeout_capture = true, freezeout_interp = interp)
     end
 
-    @testset "F1 freeze-out capture books the exact T = Tfo crossing" begin
+    @testset "F1 freeze-out capture books the T = Tfo crossing" begin
         @test 3.0 < TAUC < 6.0
         dt = 2e-3
         fo = fo_run(; dt = dt, interp = true)
@@ -74,19 +64,15 @@ else
         @test size(fo.pos) == (2, NP) && size(fo.mom) == (2, NP) && length(fo.tau) == NP
         @test all(==(1.0), fo.flag)                       # every particle crosses on this background
         @test all(isfinite, fo.pos) && all(isfinite, fo.mom)
-        # T(τ) has no radial dependence, so the crossing is the same for every particle and equal
-        # to the host-computed crossing of the interpolated field. `interp = true` must find it to
-        # far better than a step.
+        # The crossing is the same for every particle, and interp = true finds it far better than a step.
         @test maximum(abs, fo.tau .- TAUC) < 1e-6
         @info "F1 interp=true: |τ_fo − τ_c| max = $(maximum(abs, fo.tau .- TAUC)) (Δt = $dt, τ_c = $(round(TAUC; digits = 6)))"
     end
 
-    @testset "F2 freezeout_interp removes the booking lag — the raw mode's lag is PREDICTED exactly" begin
-        # Because T depends on τ alone, every particle crosses on the same step. That removes the
-        # averaging one would normally rely on — the raw lag is not "≈ Δt/2 on average", it is one
-        # deterministic offset — but it makes that offset exactly predictable, which is a sharper
-        # statement: the raw mode must book the first sampled time below Tfo, and nothing else.
-        "first τ = τ₀ + n·Δt at which the interpolated T drops below Tfo — what raw mode must book"
+    @testset "F2 freezeout_interp removes the booking lag of the raw mode" begin
+        # All particles cross on the same step, so the raw lag is one predictable offset: the raw mode must
+        # book the first sampled time below Tfo.
+        "first τ = τ₀ + n·Δt at which the interpolated T drops below Tfo"
         function first_below(dt)
             n = 1
             while KC.interpolate_2d_cpu(XGF, TGF, TFF, 0.0, TAU0 + n*dt) >= TFO
@@ -101,43 +87,39 @@ else
             itp = fo_run(; dt = dt, interp = true,  N = 20_000)
             want = first_below(dt)
             @test all(==(1.0), raw.flag) && all(==(1.0), itp.flag)
-            # the raw booking is the sampled step, to the last bit, for every particle
+            # the raw booking is the sampled step, for every particle
             @test maximum(abs, raw.tau .- want) < 1e-12
-            # ... and that step sits within one Δt above the true crossing, never below it
+            # which lies within one Δt above the crossing
             @test 0 < want - TAUC <= dt + 1e-12
             push!(rawerr, want - TAUC)
             push!(interperr, maximum(abs, itp.tau .- TAUC))
         end
-        # The interpolated mode is better at every step, by orders of magnitude, and its residual
-        # does not track Δt: it is the curvature of T across a tgrid node (the τ table is spaced
-        # 0.05 fm, so the two bracketing samples occasionally straddle a kink, and linear
-        # interpolation in T is exact only within a cell). The raw error is O(Δt) by construction.
+        # The interpolated mode is better at every step. Its residual does not follow Δt: it comes from the
+        # kink of T at a τ node (spacing 0.05 fm), since linear interpolation is exact only within a cell.
         @test all(interperr .< 1e-4)
         @test all(interperr .< 0.2 .* rawerr)
         @test rawerr[1] > rawerr[3]                       # the raw lag shrinks with Δt
         @info "F2 raw lag (τ_booked − τ_c) at Δt = 8e-3, 4e-3, 1e-3: $(round.(rawerr; sigdigits = 3));  interp residual: $(round.(interperr; sigdigits = 3))"
     end
 
-    @testset "F3 the latch fires once and the run does not stop at it" begin
-        # Running 4 fm/c longer past the crossing must not move anything that was booked: the
-        # particles keep propagating (documented behaviour) but `fo_flag` gates the write.
+    @testset "F3 the latch fires once and the run continues" begin
+        # Running longer past the crossing must not move what was booked. The particles keep propagating,
+        # but `fo_flag` gates the write.
         a = fo_run(; dt = 4e-3, interp = true, tf = 5.5,  N = 40_000, seed = 9)
         b = fo_run(; dt = 4e-3, interp = true, tf = 9.0, N = 40_000, seed = 9)
         @test all(==(1.0), a.flag) && all(==(1.0), b.flag)
         @test maximum(abs, a.tau .- b.tau) < 1e-9
-        # positions are re-sampled from the same seed, so they must agree to the noise the (tiny)
-        # drag adds — the point is that the later run did not overwrite the booking with a later state
+        # same seed, so the positions agree up to the noise of the very small drag
         @test isapprox(mean(sqrt.(sum(abs2, a.pos; dims = 1))), mean(sqrt.(sum(abs2, b.pos; dims = 1))); rtol = 1e-3)
-        # a particle that never gets cold enough is left unflagged rather than booked at t_final
+        # a particle that never gets cold enough stays unflagged
         cold = fo_run(; dt = 4e-3, interp = true, tf = 1.0, N = 20_000, Tfo = 0.01)
         @test all(==(0.0), cold.flag)
         @test all(==(0.0), cold.tau)
     end
 
     @testset "F4 the booked position is the trajectory at the crossing" begin
-        # With a drag time of ~10⁶ fm the particles free-stream, so x(τ_c) = x₀ + (p/E)(τ_c − τ₀)
-        # is known in closed form. This checks the kernel interpolates position to the crossing too,
-        # not just the time.
+        # With negligible drag the particles free-stream, so x(τ_c) = x₀ + (p/E)(τ_c − τ₀). The kernel must
+        # interpolate the position to the crossing as well as the time.
         Random.seed!(31)
         N = 40_000
         rg = collect(0.0:0.5:20.0); pg = collect(0.05:0.1:8.0); dens = ones(length(pg), length(rg))
@@ -148,16 +130,14 @@ else
             Tfo = TFO, freezeout_capture = true, freezeout_interp = true)
         E = sqrt.(M^2 .+ vec(sum(abs2, p0; dims = 1)))
         want = x0 .+ (p0 ./ E') .* (TAUC - TAU0)
-        @test maximum(abs, fo.pos .- want) < 5e-3          # free streaming + a residual O(Δt) kick
-        @test maximum(abs, fo.mom .- p0) < 5e-3            # momenta essentially untouched
+        @test maximum(abs, fo.pos .- want) < 5e-3          # free streaming and a residual O(Δt) kick
+        @test maximum(abs, fo.mom .- p0) < 5e-3            # momenta almost unchanged
         @info "F4 |x_fo − x₀ − v(τ_c−τ₀)| max = $(round(maximum(abs, fo.pos .- want); sigdigits = 3))"
     end
 
-    @testset "F5 integrator_mode = 1 MAKES THE Δt BIAS WORSE — it does not remove it" begin
-        # The documented claim is false. `integrator_mode = 1` is described in the README as
-        # "drift-midpoint drag (O(ε²))" and in the kernel as removing the O(ε) term of the
-        # pre-point drag. Measured at N = 10⁶ (SEM 0.14 %) on a uniform bath, against the 2-D
-        # Jüttner ⟨p²⟩ the engine cannot fake:
+    @testset "F5 integrator_mode = 1 makes the Δt bias larger" begin
+        # The drift midpoint is meant to remove the O(ηΔt) bias of the pre-point relativistic drag. It does
+        # not. On a uniform bath, against the 2-D Jüttner ⟨p²⟩ (N = 10⁶, SEM 0.14 %):
         #
         #     ηΔt      mode 0      mode 1     ratio
         #     0.05    −1.03 %     −1.74 %      1.70
@@ -165,20 +145,11 @@ else
         #     0.20    −3.23 %     −6.53 %      2.02
         #     0.30    −4.26 %     −9.19 %      2.16
         #
-        # Mode 1 roughly doubles the bias, at every step, with the same sign, and still scales
-        # linearly in Δt — so it is O(ε), not O(ε²).
-        #
-        # Why. The predictor is a noise-free drag half-step, p_mid = exp(−η_eff Δt/2)·p, so it can
-        # only shrink |p|. Hence E_mid < E always, hence η_eff = η_D·M/E_mid > the pre-point value
-        # Always: the correction is one-sided by construction. A true midpoint would have the noise
-        # pushing ⟨p²⟩ up as much as the drag pushes it down — that is what stationarity means — so
-        # the correct midpoint energy is ≈ the pre-point energy. Dropping the noise (which the
-        # kernel comment does deliberately, to stop η_eff correlating with ξ) trades a correlation
-        # error for a systematic drift of the same order and the same sign as the error it targets.
-        #
-        # Not a production incident: every driver in Julia/Projects/ maps its "integrator" option
-        # with `== "mid" ? 1 : 0` and no recipe passes "mid", so every Langevin product ever made
-        # used mode 0. Reported, not fixed — a fix changes what mode 1 computes. See CHANGELOG 0.2.1.
+        # The bias keeps its sign, roughly doubles, and stays linear in Δt. The predictor is a drag half-step
+        # without noise, p_mid = exp(−η_eff Δt/2)·p, so E_mid < E and the midpoint drag is always larger than
+        # the pre-point one. In the stationary state the noise raises ⟨p²⟩ as much as the drag lowers it, so
+        # the correct midpoint energy is close to the pre-point energy.
+        # Known defect, not fixed, since a fix changes what mode 1 computes. Mode 0 is the default.
         using QuadGK
         T = 0.30
         function jm(g)
@@ -210,14 +181,14 @@ else
               "ηΔt=0.30 mode0 $(round(bias[(0.30,0)]; sigdigits=3)) mode1 $(round(bias[(0.30,1)]; sigdigits=3))"
         for ed in (0.10, 0.30)
             b0, b1 = bias[(ed, 0)], bias[(ed, 1)]
-            @test b0 < -4sem                        # the pre-point bias is real and negative
-            @test b1 < -4sem                        # so is mode 1's
-            @test abs(b1) > abs(b0) + 4sem          # and mode 1's is bigger — the finding
+            @test b0 < -4sem                        # the pre-point bias is negative
+            @test b1 < -4sem                        # so is the bias of mode 1
+            @test abs(b1) > abs(b0) + 4sem          # which is larger
             @test 1.3 < b1/b0 < 3.5                 # by roughly a factor of two
-            # what the README promises, pinned as expected-fail so a real fix turns this red
+            # expected fail: passes once mode 1 removes the bias
             @test_broken abs(b1) < abs(b0)
         end
-        # the CPU still refuses the mode it does not implement
+        # the CPU refuses the mode it does not implement
         @test_throws ErrorException simulate_ensemble_bulk(CPUBackend(), rg, pg, dens, Tf, Vf, (xg, tg);
             N_particles = 10, Δt = 1e-2, final_time = 0.1, save_interval = 0.1, integrator_mode = 1)
     end

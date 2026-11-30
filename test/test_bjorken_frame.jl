@@ -1,36 +1,29 @@
 #=
-   test_bjorken_frame.jl — where the Bjorken redshift acts, with a transverse flow (2026-09-22).
+   test_bjorken_frame.jl: where the Bjorken redshift acts when there is transverse flow.
 
-   The defect this pins. With `bjorken_redshift = true` the engine scaled p_z ← p_z τ_a/τ_b on the
-   rest-frame momenta, between the boost to the rest frame and the boost back. p_z is invariant under
-   the transverse boost, so the old comment called the two orderings "the same operation" — but E* is
-   not, and the back-boost reads E*: every step the lab transverse momentum fell by γ·v·δE*. Free
-   streaming conserves the lab p_⊥ exactly (the η_s-comoving frame's transverse momentum is a
-   constant of the motion). In the fluid frame the old ordering is a spurious force −u^r p_z²/(τE*);
-   its first-order current, −n D_s κ₂ u^r/τ with κ₂ ≈ 0.9, was the "missing inertia" of
-   AttractorHydro I-43 (fitted −0.96 … −1.02 of it, prediction −1, on the stored portraits).
+   With `bjorken_redshift = true` the engine scales p_z ← p_z τ_a/τ_b. p_z is invariant under the
+   transverse boost, but E* is not, and the boost back to the lab reads E*. If the redshift acts on the
+   rest-frame momenta (`bjorken_frame = :lrf`), every step lowers the lab p_⊥ by γ·v·δE*, while free
+   streaming conserves it. In the fluid frame this is a spurious force −u^r p_z²/(τE*). With
+   `bjorken_frame = :lab` the redshift acts on the lab momenta and p_⊥ is conserved.
 
-   `test_bjorken_redshift_exact.jl` could not see this: its background has NO flow, where the two
-   orderings coincide. This file drives a uniform radial flow v = 0.5 with the collisions switched off
-   in effect (D_sT = 1e18 ⇒ τ_drag ≈ 3e18 fm), so the boost pair is exercised and nothing but the
-   redshift can move a momentum.
+   The test uses a uniform radial flow v = 0.5 and negligible drag (D_sT = 1e18, τ_drag ≈ 3e18 fm), so only
+   the redshift and the boost pair can move a momentum.
 
-   Gates:  F1  bjorken_frame = :lab conserves every particle's lab p_⊥ (free streaming)
-           F2  bjorken_frame = :lrf (the shipped default) does not: ⟨Δp_⊥⟩ < 0, and it vanishes when
-               p_z = 0 — the defect, pinned so a silent change of the default shows
-           F3  the p_z row is scaled identically by both orderings
-           F4  with no flow the two orderings agree
+   Gates:  F1  :lab conserves every particle's lab p_⊥
+           F2  :lrf, the default, does not: ⟨Δp_⊥⟩ < 0, and it vanishes for p_z = 0
+           F3  the p_z row is scaled identically in both
+           F4  without flow the two agree
 
-   Run: julia --project=Julia Julia/LangevInMedium.jl/test/test_bjorken_frame.jl
+   Run: julia --project=. test/test_bjorken_frame.jl
 =#
-import Pkg; Pkg.activate(normpath(joinpath(@__DIR__, "..", "..")); io = devnull)
 using LangevInMedium, Random, Statistics, Printf, Test
 
 const M_BF   = 1.5
 const TAU0_BF = 0.4
 const TAU1_BF = 2.4
 const N_BF   = 20_000
-const DST_FREE_BF = 1.0e18     # τ_drag ≈ 3e18 fm: residual kicks ~1e-11 per step (1e12 left ~1e-6)
+const DST_FREE_BF = 1.0e18     # τ_drag ≈ 3e18 fm, residual kicks ~1e-11 per step
 
 function run_frame(frame::Symbol; v = 0.5, pz_scale = 1.0)
     rng = MersenneTwister(20260922)
@@ -59,19 +52,18 @@ end
     lab = run_frame(:lab); lrf = run_frame(:lrf)
     @printf("  flow v = 0.5, τ %.1f → %.1f, free streaming: ⟨Δp_⊥⟩ = %+.3e (:lab)  %+.3e (:lrf)  of ⟨p_⊥⟩ = %.3f GeV\n",
             TAU0_BF, TAU1_BF, mean(lab.dpt), mean(lrf.dpt), lab.pt0)
-    # F1 — the lab transverse momentum is a constant of free streaming. The floor is not zero: the
-    # boost kernels use γ = 1/√(1 − v² + 1e-10), so each rest↔lab round trip is inexact at ~1e-10 and
-    # 2000 steps leave ~4e-7 GeV (measured, identical for both orderings and with p_z = 0). 1e-5 sits
-    # an order above that floor and four below the defect (0.16 GeV here).
+    # F1: the lab p_⊥ is conserved. The floor is not zero, because γ = 1/√(1 − v² + 1e-10) makes each boost
+    # round trip inexact at ~1e-10, and 2000 steps leave ~4e-7 GeV. The tolerance lies between that floor
+    # and the :lrf drain of 0.16 GeV.
     @test maximum(abs, lab.dpt) < 1e-5
-    # F2 — the shipped ordering drains it (sign and size), and only through p_z
+    # F2: :lrf drains p_⊥, and only through p_z
     @test mean(lrf.dpt) < -1e-2
     lrf0 = run_frame(:lrf; pz_scale = 0.0)
     @test maximum(abs, lrf0.dpt) < 1e-5
-    # F3 — p_z is scaled identically; the orderings differ only in what the back-boost does with E*
+    # F3: p_z is scaled identically in both
     @test maximum(abs, lab.pz .- lrf.pz) < 1e-9
     @test isapprox(mean(abs.(lab.pz)) / mean(abs.(lab.pz0)), TAU0_BF / TAU1_BF; rtol = 1e-6)
-    # F4 — without flow the orderings coincide
+    # F4: without flow the two agree
     a0 = run_frame(:lab; v = 0.0); b0 = run_frame(:lrf; v = 0.0)
     @test maximum(abs, a0.dpt .- b0.dpt) < 1e-9
     @test_throws ErrorException run_frame(:bogus)

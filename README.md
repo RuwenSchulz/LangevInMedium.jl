@@ -104,7 +104,7 @@ Swap `CPUBackend()` for `GPUBackend()` and nothing else changes.
 ## Examples
 
 [`examples/`](examples) holds five runnable setups, smallest first. Each prints the measured numbers
-next to the closed form they should match, and writes its figure.
+next to the closed form they should match and writes its figure.
 
 ```sh
 julia --project=. examples/01_uniform_bath.jl
@@ -114,7 +114,7 @@ LIM_NOPLOT=1 julia --project=. examples/03_four_limits.jl     # numbers only, no
 | | setup | what it shows |
 |---|---|---|
 | [**01**](examples/01_uniform_bath.jl) `uniform_bath` | a box at fixed `T`, no flow, a δ-function initial momentum | what `D_sT` sets: ⟨p²⟩ → the Jüttner value, the current decays at `(K₂/K₃)η_D`, and the MSD slope is `2·d·D_s` |
-| [**02**](examples/02_bjorken_fireball.jl) `bjorken_fireball` | a cooling, expanding fireball; the engine samples a FONLL-shaped density; freeze-out off the snapshots | a realistic run, and the radial flow lifting the `p_T` spectrum (⟨p_T⟩ 1.586 → 1.318 GeV) |
+| [**02**](examples/02_bjorken_fireball.jl) `bjorken_fireball` | a cooling, expanding medium; the engine samples a FONLL-shaped density; freeze-out from the snapshots | a realistic run and its `p_T` spectrum at freeze-out (⟨p_T⟩ 1.586 → 1.318 GeV) |
 | [**03**](examples/03_four_limits.jl) `four_limits` | `:langevin`, `:rta`, `DsT = 0`, `DsT → 0⁺`, `:none` on one background | the weak-coupling settings are three different limits |
 | [**04**](examples/04_pz_and_rapidity.jl) `pz_and_rapidity` | `momentum_dimensions = 3`, both `pz_init` modes, `track_eta_s` | what row 3 means (`p_z* = m_T sinh(y − η_s)`, not a lab `p_z`), and the kernel that makes `dN/dy = ρ(η_s) ⊛ P(K)` exact |
 | [**05**](examples/05_gpu_freezeout.jl) `gpu_freezeout` | the GPU path with `freezeout_capture` | memory ∝ `N` instead of `N·(saves+1)`, the crossing resolved to `Δt`; the run does not stop at freeze-out |
@@ -190,7 +190,7 @@ the flow profile saturates and `dv/dr = 0`.
 size. The pre-point relativistic drag gives an O(ηΔt) bias on ⟨p²⟩:
 
 ```
-|⟨p²⟩ bias| ≈ 12.0 % · (η_D Δt)^0.94      ⇒  0.046 % at the production η_D Δt ≈ 2.6·10⁻³
+|⟨p²⟩ bias| ≈ 12.0 % · (η_D Δt)^0.94      ⇒  0.046 % at η_D Δt = 2.6·10⁻³
 D_s is unbiased to ≲1 % for η_D Δt ≤ 0.08
 ```
 
@@ -211,17 +211,12 @@ Free streaming and the comoving limit have no drag to resolve and take `dt_max`.
 exactly on `initial_time + k·save_interval` and on `final_time`. `time_grid = [t_0, …, t_n]` hands in
 the step boundaries directly; a snapshot time that is not on the grid is an error.
 
-On a Bjorken fireball (T₀ = 0.5 GeV at τ₀ = 0.4 fm, run to 10.4 fm, m = 1.5 GeV, D_sT = 0.116; [`bench/bench_adaptive.jl`](bench/bench_adaptive.jl)),
-the default tolerance takes 1729 steps where Δt = 10⁻³ takes 10 000. Both agree with a Δt = 2.5·10⁻⁴
+On an expanding Bjorken medium (T₀ = 0.5 GeV at τ₀ = 0.4 fm, run to 10.4 fm, m = 1.5 GeV, D_sT = 0.116;
+[`bench/bench_adaptive.jl`](bench/bench_adaptive.jl)), the default tolerance takes 1729 steps where Δt = 10⁻³ takes 10 000. Both agree with a Δt = 2.5·10⁻⁴
 reference on ⟨p_T⟩, ⟨p_T²⟩, ⟨p·r̂⟩ and ⟨r²⟩ within the 0.05–0.2 % noise of 2·10⁶ particles. So does a
-uniform step of the same cost (Δt = 0.0058). On that fireball the saving comes from Δt = 10⁻³ being
-finer than needed, not from adapting. The variable step pays when the drag rate spans a wide range
-over the run: a hotter start, stronger coupling, or a long dilute tail.
-
-Check where a driver spends its time before switching. On an LP1 production cell (Pb+Pb, 125 k
-particles per chunk, snapshots every 0.025 fm, measured 2026-10-12 on an RTX 5070) the engine call
-went from 7.5 s (12 600 steps) to 3.3 s (2779 steps). The whole chunk takes ≈ 130 s, though: the
-driver's per-snapshot freeze-out and histogram accounting dominates, so the cell got ≈ 3 % faster.
+uniform step of the same cost (Δt = 0.0058), so here the saving comes from Δt = 10⁻³ being finer than
+needed. The variable step helps when the drag rate spans a wide range over the run, as for a hotter
+start, a stronger coupling or a long dilute tail.
 
 ## Conventions
 
@@ -246,8 +241,8 @@ momentum_dimensions = 3`: three momentum components on the transverse plane.
 
 ## CPU vs GPU
 
-Same algorithm, same keywords, same return shape. The CPU path is bit-reproducible under
-`Random.seed!`; the GPU draws from CURAND and is reproducible in ensemble moments only. The host does
+Both take the same keywords and return the same values. The CPU path is bit-reproducible under
+`Random.seed!`. The GPU draws from its own RNG and agrees with the CPU in the ensemble. The host does
 the sampling and the p_z completion on both paths, so the t0 snapshot is identical up to rounding.
 
 ## Tests and benchmarks
@@ -276,7 +271,7 @@ fails about one run in twenty); `LIM_CORPUS_NOGPU=1` runs the CPU hashes only.
 | `bench_gpu_parity.jl` | CPU ↔ GPU moments on four backgrounds and on inputs outside the table or with `\|v\| > 1`, plus a `freezeout_capture` case. The per-particle comparison is `test/test_kernel_parity.jl` |
 | `bench_semianalytic.jl` | closed forms, with plots: the Uhlenbeck–Ornstein phase-space covariance including `σ_xp`; the exact BGK moment law at four Δt spanning 100×; free streaming with the Bjorken redshift; the equilibrium shape by two-sample KS in 2 and 3 momentum rows; the comoving blast wave per particle. Figures in `bench/results/figures/` |
 | `bench_accuracy.jl` | the Δt budget: `\|⟨p²⟩ bias\| ≈ 12.0 %·(ηΔt)^0.94`, `D_s` unbiased to ≲1 % for ηΔt ≤ 0.08, and the RTA Δt ceilings |
-| `bench_adaptive.jl` | the variable step on a fireball: steps, wall time and the deviation of four observables from a Δt = 2.5·10⁻⁴ reference, for Δt = 10⁻³, four tolerances and a cost-matched uniform step |
+| `bench_adaptive.jl` | the variable step on an expanding medium: steps, wall time and the deviation of four observables from a Δt = 2.5·10⁻⁴ reference, for Δt = 10⁻³, four tolerances and a cost-matched uniform step |
 | `bench_throughput.jl` | ns per particle-step and per-call overhead for CPU/GPU × N × momentum rows × relativistic × collision mode, plus the host-side phases (sampler, `randn!`, copies) |
 
 Each ends in a `[PASS]`/`[FAIL]` line and exits non-zero on failure.
@@ -296,8 +291,8 @@ Each ends in a `[PASS]`/`[FAIL]` line and exits non-zero on failure.
 | `(GPUBackend(), …same…; kw...)` | CUDA version; exists only after `using CUDA` |
 | `(CPUBackend(), T::Float64; kw...)` | homogeneous box, momenta only (toy: fixed `κ = 2.5T³`, ignores `DsT`) |
 
-Returns `(time_points, momenta_snapshots, position_snapshots)`. `?simulate_ensemble_bulk` has the full
-keyword table; the ones that set the physics:
+Returns `(time_points, momenta_snapshots, position_snapshots)`. `?simulate_ensemble_bulk` lists
+all keywords. Those that set the physics:
 
 | keyword | default | meaning |
 |---|---|---|
@@ -307,19 +302,21 @@ keyword table; the ones that set the physics:
 | `dimensions` | 3 (**pass 2**) | 2 = transverse plane (x, y); 1 = radial mode (r, p_r) |
 | `momentum_dimensions` | 0 (= `dimensions`) | 3 with `dimensions = 2`: a longitudinal `p_z` row (thermal conditional at t0). 2-D momenta relax to the 2-D Jüttner, whose current rate λ₁η_D differs from the 3-D `K₂/K₃·η_D` by 5–12 % over z = 3.5–10 |
 | `bjorken_redshift` | false | `dp_z/dτ = −p_z/τ` between kicks (needs `momentum_dimensions = 3`, `initial_time > 0`) |
-| `bjorken_frame` | `:lrf` | where the redshift acts. `:lab`: on the lab momenta, so the lab `p_⊥` is conserved as in free streaming — use this. `:lrf` (default, reproduces every earlier output): on the rest-frame momenta inside the boost pair, which drains the lab `p_⊥` by `γ·v·δE*` per step when there is transverse flow — a spurious force `−u^r p_z²/(τE*)`. Identical without flow |
+| `bjorken_frame` | `:lrf` | where the redshift acts. `:lab`: on the lab momenta, so the lab `p_⊥` is conserved as in free streaming. Use this for new runs. `:lrf` (default, reproduces earlier outputs): on the rest-frame momenta between the two boosts, which lowers the lab `p_⊥` by `γ·v·δE*` per step when there is transverse flow, a spurious force `−u^r p_z²/(τE*)`. Identical without flow |
+| `proper_time_kicks` | false | true: kick over the particle's proper time `Δt·E*/E_lab`. With kicks over the lab step the stationary state on a flowing background is `f_J/(γ(1+v·v_r))`, so set it to true there |
+| `pz_init`, `track_eta_s` | `:thermal`, false | the `p_z` row at t0 (`:comoving`: `p_z* = 0`); integrate `η_s` and return its history as a fourth element |
 | `relativistic` | true | true: Jüttner kinematics, drag `η_D·m/E`, streaming `p/E`, Lorentz boosts. false: the exactly solvable Galilean process, drag `η_D`, streaming `p/m`, boosts `p∥ ∓ m·v` |
 | `collision_mode` | `:langevin` | `:rta`: BGK re-draw from the local Jüttner with probability `1 − e^{−Δt/τ_n}`, τ_n the current time `tau_n_main3`. `:none`: free streaming, no drag, no noise, no frame change (the Bjorken redshift still applies). `DsT = 0` is the comoving limit, not free streaming |
 | `x_init, p_init` | sampler | `(2, N)` lab positions and **rest-frame** momenta (the t0 lab boost is applied inside) |
 | `cartesian_spatial_sampling`, `antithetic_momenta` | auto, false | sampler mode (disc rejection vs polar inverse-CDF); (p, −p) pairs |
-| `position_diffusion`, `reflecting_boundary` | false | extra overdamped position kicks (double-counts vs hydro); reflect at `r = xgrid[end]` |
+| `position_diffusion`, `reflecting_boundary` | false | extra overdamped position kicks, on top of the diffusion of the momentum dynamics; reflect at `r = xgrid[end]` |
 | `momentum_langevin` | true | false (or `DsT = 0`): particles move with the flow, `p = m·γ·v`, every momentum row beyond the spatial ones set to zero |
 | `V2Evolutionn, psi2` | — | elliptic modulation `v → v(1 + 2v₂cos 2(φ−Ψ₂))` |
 | `adaptive_dt` | false | true: the variable step above; `Δt` unused. Tolerances `adaptive_drag_tol`, `adaptive_bg_tol` (0.01, 0.01), bounds `dt_min`, `dt_max` (1e-5, 0.1 fm) |
-| `kappa_law` | — | `KappaLaw(gL, gT)`: momentum diffusion depending on `\|p*\|` and different along (κ_L) and across (κ_T) the quark's rest-frame momentum, `κ_X = N(T)·(2T³/D_sT)·g_X(p, T)`, with the Itô drift that keeps the Jüttner stationary. `norm = :green_kubo` (default) fixes N so the Green–Kubo `D_s` is still `D_sT/T`; `:rest` fixes the drag at rest instead. Cartesian, relativistic, `:langevin` only; not with `adaptive_dt`. Absent: the constant κ, bit-identical |
+| `kappa_law` | — | `KappaLaw(gL, gT)`: momentum diffusion depending on `\|p*\|` and different along (κ_L) and across (κ_T) the quark's rest-frame momentum, `κ_X = N(T)·(2T³/D_sT)·g_X(p, T)`, with the Itô drift that keeps the Jüttner stationary. `norm = :green_kubo` (default) fixes N so the Green–Kubo `D_s` is still `D_sT/T`; `:rest` fixes the drag at rest instead. Cartesian, relativistic, `:langevin` only; not with `adaptive_dt`. Absent: the constant κ |
 | `time_grid` | — | explicit step boundaries `[initial_time, …, final_time]`; must contain every snapshot time; `Δt` unused |
 | GPU only: `freezeout_capture, freezeout_interp` | false | latch each particle's `T = Tfo` crossing; returns a NamedTuple `(pos, mom, tau, flag)` instead of histories. The run does not stop at freeze-out |
-| GPU only: `integrator_mode` | 0 | 1 = drift-midpoint drag. It roughly doubles the Δt bias instead of removing it; the CPU refuses 1 |
+| GPU only: `integrator_mode` | 0 | 1 = drift-midpoint drag, which has about twice the Δt bias of 0; the CPU refuses 1 |
 | GPU only: `verbose` | false | print device + memory status at entry |
 
 </details>
@@ -337,22 +334,23 @@ src/kernels_cpu.jl        per-step CPU kernels (boosts, forces, momentum/positio
 src/timegrid.jl           the variable step: adaptive_time_grid, check_time_grid
 src/simulate_cpu.jl       CPU driver (+ _snapshot_times)
 src/simulate.jl           public dispatch + the Requires hook
-src/kernels_gpu.jl        CUDA kernels, line-for-line twins of the CPU ones (bench_gpu_parity.jl checks them)
+src/kernels_gpu.jl        CUDA kernels, twins of the CPU ones (checked by test_kernel_parity.jl)
 src/simulate_gpu.jl       GPU driver (freeze-out capture, RTA inverse-CDF table)
 src/simulate_gpu_wrapper.jl   the GPU method, included by the hook
 examples/                 five runnable setups + example_common.jl (background builders) and a README
 src/data/Fluidum_MIS_HQ.jld2  a Fluidum MIS background (23 MB), not read by the package
-test/                     runtests.jl (drives everything below), regression_corpus.jl (+ baseline)
-  test_kernel_units.jl        every primitive against an independent construction (interpolant, spline
-                              evaluator, both boosts, the two Jüttner samplers, FONLL fidelity, the box path)
-  test_kernel_parity.jl       CPU↔GPU, kernel by kernel, same injected noise, ≤1e-12
-  test_gpu_only_paths.jl      freezeout_capture and integrator_mode = 1
-  test_time_convention.jl     which step time each kernel reads the background at
-  test_limits_and_contracts.jl the limits (D_sT → 0, comoving, free streaming) and the input
-                              contract (a table that ends before final_time, a non-uniform grid, m ≤ 0)
-  test_adaptive_dt.jl         the variable step: a uniform time_grid ≡ fixed Δt (CPU and GPU), the grid contract
-  test_relativistic_switch.jl, test_momentum_dims3.jl, test_proper_time_kicks.jl,
-  test_rta_proper_time.jl, test_bjorken_redshift_exact.jl
+test/                     runtests.jl, regression_corpus.jl (+ baseline)
+  test_kernel_units.jl         each primitive against an independent construction
+  test_kernel_parity.jl        CPU against GPU, kernel by kernel, same noise, 1e-12
+  test_gpu_only_paths.jl       freezeout_capture and integrator_mode = 1
+  test_time_convention.jl      the time at which each kernel reads the background
+  test_limits_and_contracts.jl the limits (D_sT → 0, comoving, free streaming) and the input checks
+  test_adaptive_dt.jl          the variable step
+  test_kappa_law.jl            κ_L(p, T) ≠ κ_T(p, T)
+  test_relativistic_switch.jl, test_momentum_dims3.jl, test_pz_lab_rapidity.jl, test_proper_time_kicks.jl,
+  test_rta_proper_time.jl, test_bjorken_redshift_exact.jl, test_bjorken_frame.jl
+  test_background3d.jl, test_boost2d.jl, test_simulate2d.jl, test_flow_direction2d.jl   2-D backgrounds
+  bitid_production_paths.jl    seeded CPU and GPU hashes of the common switches
 bench/                    bench_common.jl, bench_semianalytic.jl (closed forms + plots), bench_accuracy.jl
                           (the Δt budget), bench_adaptive.jl, bench_physics_gates.jl, bench_gpu_parity.jl, bench_throughput.jl,
                           results/ (+ results/figures/)

@@ -1,30 +1,21 @@
 #!/usr/bin/env julia
-# ==============================================================================================
-# bench_gpu_parity.jl — CPU ↔ GPU agreement, including the inputs that separate the two.
+# bench_gpu_parity.jl: CPU and GPU runs agree in their moments
 #
-# This is the statistical half of the CPU/GPU comparison. Since 2026-08-31 the deterministic
-# half lives in `test/test_kernel_parity.jl`, which drives each kernel pair with the same inputs
-# and the same injected noise and compares per particle at 1e-12 or tighter. Prefer that file when
-# asking "do the two backends compute the same thing"; this one answers the different and still
-# necessary question "do two full RUNS, with different RNG streams, land in the same place".
+# Two full runs with different random streams are compared in their ensemble moments. The comparison
+# per particle, with the same injected noise, is `test/test_kernel_parity.jl`.
 #
-# The GPU kernels were hand-transliterated from the CPU ones and drifted: the CPU interpolant
-# clamps the query point to the tabulated domain, the CPU boosts clamp |v| < 1 and the CPU
-# force/diffusion kernels clamp T ≥ 0 — the GPU versions did none of these (see CHANGELOG
-# 0.2.0). On a well-behaved background the two paths agree to the statistical floor; these
-# adversarial cases put particles outside the grid, hand in a field cell with |v| > 1 and a
-# T = 0 region, and ask both backends for a finite, mutually consistent answer.
+# Besides four ordinary backgrounds the script uses inputs outside the table: particles that leave
+# the grid, a run that outlasts the time table, and a flow-field cell with |v| > 1. Both backends
+# clamp the query point to the table and |v| below 1, so both must stay finite and agree.
 #
-#   julia --project=Julia Julia/LangevInMedium.jl/bench/bench_gpu_parity.jl
-# ==============================================================================================
+#   julia --project=. bench/bench_gpu_parity.jl
 include(joinpath(@__DIR__, "bench_common.jl"))
 using QuadGK
-gpu_available() || (println("CUDA not functional — nothing to compare"); exit(0))
+gpu_available() || (println("CUDA not functional, nothing to compare"); exit(0))
 
 const M, DST, N = 1.5, 0.11634, 50_000
-# CURAND is unseedable, so a GPU run is one sample of the ensemble: at N = 50 000 the run-to-run
-# spread of ⟨p²⟩ is 1.5 % (8 repeats, measured 2026-08-22) while the GPU mean sits 0.66 % from the
-# CPU. The default tolerance is the scatter, not the agreement — tighten it only by averaging runs.
+# The device random stream is not seeded here, so a GPU run is one sample of the ensemble. At
+# N = 50 000 the run-to-run spread of ⟨p²⟩ is 1.5 %, and the default tolerance reflects that scatter.
 moms(mom, pos) = (p2 = mean(sum(abs2, mom[end]; dims = 1)), x2 = mean(sum(abs2, pos[end]; dims = 1)),
                   r = mean(sqrt.(sum(abs2, pos[end]; dims = 1))))
 function compare(label, xg, tg, Tf, Vf; rtol = 0.03, kw...)
@@ -41,7 +32,7 @@ function compare(label, xg, tg, Tf, Vf; rtol = 0.03, kw...)
     gate!(okm, "$label: GPU moments within $(rtol) of CPU")
 end
 
-println("── nominal backgrounds ──")
+println("--- nominal backgrounds ---")
 let
     xg = collect(0.0:0.25:40.0); tg = collect(0.4:0.1:2.0)
     Tf = [max(0.12, 0.45 * exp(-r^2 / 60) * (0.4 / τ)^(1 / 3)) for r in xg, τ in tg]
@@ -55,33 +46,28 @@ let
     compare("flow, RTA", xg, tg, Tf, Vf; dt = 2e-3, tfinal = 1.0, save = 0.25, x0, p0, seed = 14, collision_mode = :rta)
 end
 
-println("── adversarial: particles leave the tabulated (r, τ) domain ──")
+println("--- particles leave the tabulated (r, τ) domain ---")
 let
-    # T falls linearly in r and τ and the run outlasts the time table: extrapolating the table gives
-    # T < 0. The CPU interpolant clamps the query point to the last tabulated value; an unclamped
-    # one extrapolates to negative T ⇒ κ < 0 ⇒ √κ = NaN in the force kernel (and, with position
-    # diffusion on, D < 0 silently switches the diffusion off instead of flooring T).
+    # T falls linearly in r and τ and the run outlasts the time table, so an extrapolation would give
+    # T < 0, κ < 0 and √κ = NaN. The interpolant clamps the query point to the table instead.
     xg = collect(0.0:0.5:10.0); tg = collect(0.0:0.25:0.5)
     Tf = [0.45 - 0.030 * r - 0.2 * τ for r in xg, τ in tg]       # 0.05 GeV at (r=10, τ=0.5); negative beyond
     Vf = zeros(length(xg), length(tg))
     rng = MersenneTwister(2)
     x0 = 9.0 .* ones(2, N) ./ sqrt(2)
     p0 = 2.5 .* ones(2, N) ./ sqrt(2) .+ 0.3 .* randn(rng, 2, N)   # at r = 9, heading outward at ~0.9c
-    # Note: tfinal/save = 2.5/1.25 is deliberately not step-divisible (floor(2.5/Δt) = 1250 steps,
-    # save_every = round(1.25/Δt) = 625 ⇒ 124 steps trail off the history). The `save_interval does
-    # not divide the evolution` warning below is expected and is itself under test: both backends
-    # must drop the same steps and report the same snapshot times.
+    # If a `save_interval does not divide the evolution` warning appears, both backends must drop the
+    # same steps and report the same snapshot times, which `compare` checks.
     compare("outside grid in r and τ", xg, tg, Tf, Vf; dt = 2e-3, tfinal = 2.5, save = 1.25, x0, p0, seed = 21)
     compare("outside grid, position_diffusion", xg, tg, Tf, Vf; dt = 2e-3, tfinal = 2.5, save = 1.25, x0, p0, seed = 22,
             position_diffusion = true, rtol = 0.06)
 end
 
-println("── adversarial: a flow-field cell with |v| > 1 ──")
+println("--- a flow-field cell with |v| > 1 ---")
 let
-    # v = 1.02 in the outer cells (a hydro table with a superluminal glitch). The CPU clamps
-    # v to √(1−1e−12) — γ ≈ 10⁶, absurd but finite and the same on both backends once clamped;
-    # unclamped, 1−v²+1e−10 < 0 and γ is NaN. The mean p² is dominated by the γ ≈ 10⁶ outliers,
-    # so the agreement gate here is the median p², which the glitch cells do not reach.
+    # v = 1.02 in the outer cells, as in a hydro table with a superluminal cell. Both backends clamp
+    # v to √(1−1e−12), which gives a huge but finite γ. The mean p² is dominated by those particles,
+    # so the two backends are compared in the median p².
     xg = collect(0.0:0.5:20.0); tg = collect(0.0:0.25:2.0)
     Tf = fill(0.30, length(xg), length(tg))
     Vf = [r > 12 ? 1.02 : 0.08 * r for r in xg, τ in tg]
@@ -97,13 +83,12 @@ let
     gate!(isfinite(medg) && isapprox(medc, medg; rtol = 0.03), "|v| = 1.02 cells: GPU median p² within 0.03 of CPU")
 end
 
-println("── GPU-only: freeze-out capture on a flowing background ──")
+println("--- GPU only: freeze-out capture on a flowing background ---")
 let
-    # No CPU twin exists, so this is a self-consistency gate: every particle must latch exactly
-    # once, inside the run, with a finite state. The quantitative check (the crossing booked to
-    # 2.7e-15 against a host-computed reference) is `test/test_gpu_only_paths.jl` F1-F4.
-    # the run must outlast the centre's cooling: T(r=0, τ) = 0.45(0.4/τ)^{1/3} reaches Tfo = 0.155
-    # only at τ ≈ 9.8 fm, so a 7.4 fm run leaves ~10 % of the ensemble legitimately unfrozen.
+    # There is no CPU counterpart, so this is a consistency check. Every particle must be recorded
+    # once, inside the run, with a finite state. `test/test_gpu_only_paths.jl` F1–F4 compare the
+    # crossing with a host-computed reference. The run has to outlast the cooling of the centre, where
+    # T = 0.45(0.4/τ)^{1/3} reaches Tfo = 0.155 at τ ≈ 9.8 fm.
     xg = collect(0.0:0.25:40.0); tg = collect(0.4:0.1:12.0)
     Tf = [max(0.10, 0.45*exp(-r^2/60)*(0.4/τ)^(1/3)) for r in xg, τ in tg]
     Vf = [0.6*r/(r + 4.0)*min(1.0, τ/2.0) for r in xg, τ in tg]
@@ -119,18 +104,14 @@ let
     @printf("    %-34s flagged %.3f  τ_fo ∈ [%.3f, %.3f]  non-finite %d\n",
             "freezeout_capture", frac, minimum(fo.tau[fo.flag .== 1]), maximum(fo.tau[fo.flag .== 1]),
             nonfinite(fo.pos) + nonfinite(fo.mom) + nonfinite(fo.tau))
-    gate!(frac == 1.0, "freezeout_capture: EVERY particle latches once the run outlasts the centre's cooling ($(fmt(100frac; d=1)) %)")
-    gate!(nonfinite(fo.pos) + nonfinite(fo.mom) + nonfinite(fo.tau) == 0, "freezeout_capture: all booked states finite")
-    gate!(all(0.4 .<= fo.tau[fo.flag .== 1] .<= 11.4), "freezeout_capture: every booked τ lies inside the run")
+    gate!(frac == 1.0, "freezeout_capture: every particle is recorded once the run outlasts the centre's cooling ($(fmt(100frac; d=1)) %)")
+    gate!(nonfinite(fo.pos) + nonfinite(fo.mom) + nonfinite(fo.tau) == 0, "freezeout_capture: all recorded states finite")
+    gate!(all(0.4 .<= fo.tau[fo.flag .== 1] .<= 11.4), "freezeout_capture: every recorded τ lies inside the run")
     gate!(size(fo.pos) == (2, N) && size(fo.mom) == (2, N), "freezeout_capture: returns (2, N) position and momentum")
 end
 
-# Note (corrected 2026-08-31): a field with T = 0 (or T < 0) cells is rejected by
-# `_build_time_spline` ("Tmin must be > 0") on both backends before any kernel runs, so no driver
-# can reach T = 0 — the statement below is right about reachability. It was wrong to conclude that
-# the two backends therefore agree there: driven directly, they do not. At T = 0 the CPU RTA
-# sampler returns |p*| = 0 and zeroes the momentum, while the GPU inverse-CDF table clamps to its
-# coldest column and returns a finite thermal |p*|. Recorded as a known divergence in
-# `test/test_kernel_parity.jl` @testset "D1a".
+# A field with T ≤ 0 cells is refused on both backends before any kernel runs ("Tmin must be > 0").
+# Called directly at T = 0, the two RTA kernels differ. The CPU sampler returns |p*| = 0, and the GPU
+# table clamps to its coldest column. See `test/test_kernel_parity.jl`, testset "D1a".
 
 finish!("bench_gpu_parity")

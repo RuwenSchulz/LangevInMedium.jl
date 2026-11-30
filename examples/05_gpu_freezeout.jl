@@ -1,24 +1,18 @@
 #!/usr/bin/env julia
-# ==============================================================================================
-# 05 — the GPU PATH and on-the-fly freeze-out (the production pattern)
+# 05: the GPU backend with freeze-out capture
 #
-# The shape a real campaign takes. Two things this shows that no other example does:
+# With `freezeout_capture = true` (GPU only) each particle records its state in the step where its
+# local T first crosses Tfo. The driver returns a NamedTuple `(pos, mom, tau, flag)` instead of the
+# histories, so the memory scales with N and no longer with N·(saves+1), and the crossing is resolved
+# to Δt. `freezeout_interp = true` (default) records the interpolated crossing, `false` the first step
+# below Tfo, which is late by O(Δt).
 #
-#   · `freezeout_capture = true` (GPU only). Each particle latches its own state the step its local
-#     T first crosses Tfo, and the driver returns a NamedTuple `(pos, mom, tau, flag)` instead of
-#     histories. Memory is then ∝ N instead of ∝ N·(saves+1) — at N = 10⁶ with 500 snapshots the
-#     history alone is 24 GB on the device, which is why the latch exists — and the crossing is
-#     resolved to Δt rather than to the save cadence. `freezeout_interp = true` (the default) books
-#     the interpolated crossing, measured accurate to 2.7e-15; `false` books the first sampled step
-#     below Tfo, which is O(Δt) late and predictably so.
-#   · the run does not stop at freeze-out. The latch records; the particle keeps going. That is
-#     deliberate — a Cooper–Frye surface can be crossed more than once — and worth knowing before
-#     you interpret `tau`.
+# The run continues after freeze-out. `tau` is the time of the first crossing, and a particle can
+# cross the surface again later.
 #
-# Falls back to the CPU (without the latch) when CUDA is unavailable, so it always runs.
+# Without CUDA the script falls back to the CPU and runs without the capture.
 #
-#   julia --project=Julia Julia/LangevInMedium.jl/examples/05_gpu_freezeout.jl
-# ==============================================================================================
+#   julia --project=. examples/05_gpu_freezeout.jl
 include(joinpath(@__DIR__, "example_common.jl"))
 
 const M   = 1.5
@@ -33,8 +27,8 @@ catch
     false
 end
 N = have_gpu ? 500_000 : 50_000
-println(have_gpu ? "CUDA is functional — running the GPU path with the freeze-out latch, N = $N" :
-                   "no usable CUDA — falling back to the CPU without the latch, N = $N")
+println(have_gpu ? "CUDA is functional, running the GPU path with freeze-out capture, N = $N" :
+                   "no usable CUDA, running on the CPU without freeze-out capture, N = $N")
 
 xg, tg, Tf, Vf = bjorken_fireball(; τ0 = τ0, τf = τf)
 r_grid = collect(range(0.0, 20.0; length = 150))
@@ -43,14 +37,13 @@ density = fonll_density(r_grid, p_grid; σ = 3.0)
 
 common = (; N_particles = N, Δt = 5e-3, initial_time = τ0, final_time = τf, save_interval = 0.5,
             m = M, DsT = DST, dimensions = 2, momentum_dimensions = 3, bjorken_redshift = true,
-            cartesian_spatial_sampling = false,   # polar inverse CDF; the Cartesian mode's
-                                                  # acceptance is the fireball's area fraction
+            cartesian_spatial_sampling = false,   # polar inverse CDF, see example 02
             proper_time_kicks = true, Tfo = TFO)
 
 if have_gpu
-    # ── the latch ──────────────────────────────────────────────────────────────────────────────
-    # Returns a NamedTuple, not (t, mom, pos). `flag[i] > 0` means particle i crossed; `tau[i]` is
-    # its crossing time, `pos[:, i]` / `mom[:, i]` its state there.
+    # --- freeze-out capture ---
+    # Returns a NamedTuple. `flag[i] > 0` means that particle i crossed, `tau[i]` is its crossing
+    # time and `pos[:, i]`, `mom[:, i]` are its state there.
     Random.seed!(5)
     fo = Base.invokelatest(simulate_ensemble_bulk, GPUBackend(), r_grid, p_grid, density,
         Tf, Vf, (xg, tg); freezeout_capture = true, freezeout_interp = true, common...)
@@ -58,20 +51,19 @@ if have_gpu
     nfo = count(crossed)
     pT  = vec(sqrt.(sum(abs2, view(fo.mom, 1:2, :); dims = 1)))
     r   = vec(sqrt.(sum(abs2, fo.pos; dims = 1)))
-    @printf("\nlatched: %d / %d (%.1f %%) crossed T = %.3f GeV by τ = %.1f fm\n",
+    @printf("\ncaptured: %d / %d (%.1f %%) crossed T = %.3f GeV by τ = %.1f fm\n",
             nfo, N, 100nfo / N, TFO, τf)
     @printf("  ⟨τ_fo⟩ = %.3f fm (sd %.3f)   ⟨r_fo⟩ = %.3f fm   ⟨p_T⟩ = %.4f GeV   ⟨p_z*⟩² = %.5f\n",
             mean(fo.tau[crossed]), std(fo.tau[crossed]), mean(r[crossed]),
             mean(pT[crossed]), mean(view(fo.mom, 3, crossed) .^ 2))
-    # what the latch buys, in bytes
+    # memory, full history against captured state
     hist_bytes = 3 * N * (Int(floor((τf - τ0) / 0.5)) + 1) * 8 + 2 * N * (Int(floor((τf - τ0) / 0.5)) + 1) * 8
     latch_bytes = (3 + 2 + 1 + 1) * N * 8
-    @printf("  device memory: full history ≈ %.2f GB   vs the latch ≈ %.2f MB   (%.0f×)\n",
+    @printf("  device memory: full history ≈ %.2f GB   captured state ≈ %.2f MB   (%.0f×)\n",
             hist_bytes / 2^30, latch_bytes / 2^20, hist_bytes / latch_bytes)
     println("""
-  Note: the run does not stop at the crossing — the latch records and the particle keeps evolving.
-    `tau` is the first crossing, which is what a Cooper–Frye surface wants, but a particle that
-    re-enters the hot region is still being propagated afterwards.""")
+  The run does not stop at the crossing. `tau` is the first crossing, and a particle that re-enters
+  the hot region is still propagated afterwards.""")
     if plots_on()
         edges = range(0.0, 6.0; length = 31)
         c, h = hist(pT[crossed], edges)
@@ -93,7 +85,7 @@ else
     pT = vec(sqrt.(sum(abs2, view(mom[end], 1:2, :); dims = 1)))
     @printf("\nCPU fallback: %d snapshots, ⟨p_T⟩ at τ = %.1f fm is %.4f GeV\n",
             length(t), t[end], mean(pT))
-    println("  (the on-the-fly latch is GPU-only; example 02 shows the snapshot-based alternative)")
+    println("  (freeze-out capture is GPU only; example 02 reads the freeze-out off the snapshots)")
     if plots_on()
         edges = range(0.0, 6.0; length = 31)
         c, h = hist(pT, edges)

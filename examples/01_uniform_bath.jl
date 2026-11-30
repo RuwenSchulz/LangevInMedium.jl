@@ -1,31 +1,25 @@
 #!/usr/bin/env julia
-# ==============================================================================================
-# 01 — thermalisation in a uniform bath
+# 01: thermalisation in a uniform bath
 #
-# The smallest complete setup: a box at fixed T with no flow, charm quarks started far from
-# equilibrium, and the one question the engine has to get right — does the ensemble relax to the
-# Jüttner distribution at the rate the Einstein relation prescribes?
+# The smallest complete setup. A box at fixed T with no flow, and charm quarks that all start at
+# |p| = 2.5 GeV. The run checks four closed forms: the Jüttner ⟨p²⟩, the ℓ=1 decay rate
+# (K₂/K₃)·η_D, the Jüttner momentum distribution and the mean-square displacement slope 2·d·D_s.
 #
-# Everything here has a closed form, which is why this is the first example: if a change to the
-# engine breaks something, it breaks here first and visibly.
-#
-#   julia --project=Julia Julia/LangevInMedium.jl/examples/01_uniform_bath.jl
-#   LIM_NOPLOT=1 ...     numbers only
-# ==============================================================================================
+#   julia --project=. examples/01_uniform_bath.jl
+#   LIM_NOPLOT=1 julia --project=. examples/01_uniform_bath.jl      numbers only
 include(joinpath(@__DIR__, "example_common.jl"))
 using QuadGK
 
 const M   = 1.5        # charm mass [GeV]
 const T   = 0.30       # bath temperature [GeV]
-const DST = 0.11634    # the D_s·T label — see below for what it means dynamically
+const DST = 0.11634    # D_s·T, dimensionless
 const N   = 100_000
 
-# ── what D_sT actually sets ────────────────────────────────────────────────────────────────────
-# The engine takes one transport coefficient. Everything else follows from the Einstein relation:
+# --- transport coefficients ---
+# The engine takes one coefficient, D_sT. The Einstein relation fixes the drag and the noise,
 #     τ_drag = m·D_sT/T²   [fm]        η_D = 1/τ_drag          κ = 2mT·η_D
-# and the diffusion-current relaxation time τ_n = τ_drag·K₃/K₂ is then a derived quantity, not a
-# second input. Do not build the drag from `tau_n_main3` — that applies K₃/K₂ once too often and
-# inflates the realised D_s by 1.26–1.74× (it was the state of every product before 2026-08-02).
+# and the diffusion-current relaxation time follows as τ_n = τ_drag·K₃/K₂ (`tau_n_main3`). The drag
+# must be built from `tau_drag`. Using `tau_n_main3` there makes D_s too large by K₃/K₂.
 τ_drag = tau_drag(T, M, DST)
 η_D    = 1 / τ_drag
 τ_n    = tau_n_main3(T, M, DST)
@@ -36,12 +30,11 @@ D_s    = (DST / T) * HBARC                       # [fm], the spatial diffusion c
 
 xg, tg, Tf, Vf = uniform_bath(T; τf = 26 * τ_drag)   # the table must outlast the run
 
-# ── the initial condition ──────────────────────────────────────────────────────────────────────
-# `x_init`/`p_init` inject particles directly and bypass the sampler — the right choice whenever
-# you want to control the IC exactly. `p_init` is a local-rest-frame momentum: the engine applies
-# the t0 lab boost itself. Here the bath does not flow, so the two frames coincide.
-# All particles start with |p| = 2.5 GeV in +x: a δ-function far from equilibrium, and a pure ℓ=1
-# (current) perturbation, so both the isotropisation and the current decay are visible.
+# --- initial condition ---
+# `x_init`/`p_init` inject the particles directly and bypass the sampler. `p_init` is a
+# local-rest-frame momentum and the engine applies the lab boost at t0. This bath does not flow, so
+# the two frames coincide. All particles start with p = 2.5 GeV along +x, which is far from
+# equilibrium and carries a current, so both the isotropisation and the current decay are visible.
 x0 = zeros(2, N)
 p0 = zeros(2, N); p0[1, :] .= 2.5
 
@@ -50,7 +43,7 @@ rg   = collect(0.0:0.5:20.0)                     # unused (x_init bypasses the s
 pg   = collect(range(0.0, 10.0; length = 300))
 dens = ones(length(pg), length(rg))
 
-Random.seed!(1)                                  # the CPU path is bit-reproducible under this
+Random.seed!(1)                                  # makes the CPU path bit-reproducible
 t, mom, pos = simulate_ensemble_bulk(CPUBackend(), rg, pg, dens, Tf, Vf, (xg, tg);
     x_init      = x0,
     p_init      = p0,
@@ -62,44 +55,41 @@ t, mom, pos = simulate_ensemble_bulk(CPUBackend(), rg, pg, dens, Tf, Vf, (xg, tg
     m           = M,
     DsT         = DST,
     dimensions  = 2,                             # transverse plane
-    momentum_dimensions = 3,                     # but three momentum rows — see below
+    momentum_dimensions = 3,                     # three momentum rows, see below
     Tfo         = 0.0)
 
-# ── why momentum_dimensions = 3 on a 2-D plane ─────────────────────────────────────────────────
-# `dimensions` sets the positions. If the momenta are 2-D too, the ensemble relaxes to the 2-D
-# Jüttner, whose ℓ=1 rate λ₁η_D differs from the 3-D K₂/K₃·η_D by 5–12 % over z = 3.5–10 — and the
-# hydro coefficients (τ_n = D_s z K₃/K₂, κ) are matched in the 3-D theory. Three momentum rows on a
-# two-dimensional plane is the combination that removes that convention offset.
+# --- momentum_dimensions = 3 on a 2-D plane ---
+# `dimensions` sets the number of position components. With 2-D momenta the ensemble relaxes to the
+# 2-D Jüttner, whose ℓ=1 rate λ₁η_D differs from the 3-D K₂/K₃·η_D by 5–12 % over z = 3.5–10. The
+# hydrodynamic coefficients (τ_n = D_s z K₃/K₂, κ) are the 3-D ones, so the momenta need three rows.
 t = collect(t)
 p2  = [mean(sum(abs2, m; dims = 1)) for m in mom]
 px  = [mean(view(m, 1, :)) for m in mom]
 p2eq = juttner_mean(p -> p^2, M, T, 3)
 K2K3 = Bessels.besselkx(2, M / T) / Bessels.besselkx(3, M / T)
 
-# closed forms
-#   ⟨p²⟩ relaxes towards the Jüttner value; the current ⟨p_x⟩ decays at exactly λ₁η_D = (K₂/K₃)η_D
+# ⟨p²⟩ relaxes to the Jüttner value and the current ⟨p_x⟩ decays at λ₁η_D = (K₂/K₃)η_D.
 sel = px .> 0.10 * px[1]
 c   = hcat(ones(sum(sel)), t[sel]) \ log.(px[sel])
 rate_fit = -c[2]
-# Two estimators of the same rate, and the difference between them is the point of this block.
-#   · the fitted slope of ln⟨p_x⟩ accumulates the kick noise: its floor is ≈ 2.4 %·√(10⁶/N), so at
-#     N = 10⁵ it is ±7.6 % and a 5 % miss means nothing;
-#   · the instantaneous estimator is the exact moment equation d⟨p_x⟩/dt = −η_D⟨(m/E)p_x⟩, i.e.
-#     rate(t) = η_D⟨(m/E)p_x⟩/⟨p_x⟩. It is a ratio of two sums over the same particles, so the noise
-#     largely cancels — but it equals λ₁ only once δf has relaxed onto the ℓ=1 eigenmode.
-# From this δ-function IC it starts at η_D·m/E(p₀) — every particle has the same energy, so the
-# weight ⟨m/E⟩ is just m/E(p₀), far from its thermal value — and climbs to λ₁η_D as the ensemble
-# spreads. λ₁ is an asymptotic eigenvalue, not the instantaneous rate of an arbitrary initial state.
+# The rate is estimated in two ways.
+#   1. The fitted slope of ln⟨p_x⟩. It accumulates the kick noise, with a floor of
+#      ≈ 2.4 %·√(10⁶/N), which is ±7.6 % at N = 10⁵.
+#   2. The moment equation d⟨p_x⟩/dt = −η_D⟨(m/E)p_x⟩, which gives rate(t) = η_D⟨(m/E)p_x⟩/⟨p_x⟩.
+#      Both sums run over the same particles, so most of the noise cancels. The ratio equals λ₁η_D
+#      once δf has relaxed onto the ℓ=1 eigenmode.
+# In this initial condition every particle has the same energy, so the second estimator starts at
+# η_D·m/E(p₀) and climbs to λ₁η_D as the ensemble spreads.
 rate_inst(k) = begin
     Ek = sqrt.(M^2 .+ vec(sum(abs2, mom[k]; dims = 1)))
     η_D * mean((M ./ Ek) .* view(mom[k], 1, :)) / mean(view(mom[k], 1, :))
 end
 floor_pct = 2.4 * sqrt(1e6 / N)
-# The standard error on ⟨p_x⟩ itself, snapshot by snapshot: once the current falls below this the
-# measurement is reading its own noise, not the engine. It is what the figure's shaded band is.
+# Standard error of ⟨p_x⟩ per snapshot, drawn as the shaded band in the figure. Below it the current
+# is lost in the statistical noise.
 sem_px = [std(view(m, 1, :)) / sqrt(N) for m in mom]
 
-println("── relaxation ──")
+println("--- relaxation ---")
 @printf("  ⟨p²⟩:  %.4f → %.4f GeV²   (Jüttner ⟨p²⟩ = %.4f, off by %+.2f %%)\n",
         p2[1], p2[end], p2eq, 100 * (p2[end] / p2eq - 1))
 println("  ℓ=1 instantaneous rate η_D⟨(m/E)p_x⟩/⟨p_x⟩, approaching λ₁η_D = $(round(K2K3 * η_D; digits = 4)) fm⁻¹:")
@@ -110,9 +100,9 @@ end
 @printf("  ℓ=1 rate, fitted slope of ln⟨p_x⟩ over the window = %.4f fm⁻¹  (%+.1f %%, noise floor ±%.1f %% at N = %d)\n",
         rate_fit, 100 * (rate_fit / (K2K3 * η_D) - 1), floor_pct, N)
 
-# ── the spatial sector: MSD slope = 2·d·D_s ────────────────────────────────────────────────────
+# --- mean-square displacement, slope = 2·d·D_s ---
 msd = [mean(sum(abs2, x .- pos[1]; dims = 1)) for x in pos]
-dif = t .>= 12 * τ_drag                          # ≫ τ_drag: well past the ballistic stage
+dif = t .>= 12 * τ_drag                          # well past the ballistic stage
 cd  = hcat(ones(sum(dif)), t[dif]) \ msd[dif]
 @printf("  MSD slope / 4 = %.5f fm   vs D_s = D_sT/T·ħc = %.5f fm   (%.2f %%)\n\n",
         cd[2] / 4, D_s, 100 * (cd[2] / 4 / D_s - 1))
@@ -125,14 +115,10 @@ if plots_on()
     pa = plot(t ./ τ_drag, p2; m = :circle, c = :steelblue, xlabel = "t / τ_drag",
               ylabel = "⟨p²⟩ [GeV²]", label = "engine", title = "isotropisation")
     hline!(pa, [p2eq]; ls = :dash, c = :black, label = "Jüttner ⟨p²⟩")
-    # The current decays exponentially until it reaches the ensemble's own standard error on
-    # ⟨p_x⟩ — below that band the points are noise, which is why the rate is fitted only over
-    # `sel` (⟨p_x⟩ > 10 % of its initial value). Drawing the band keeps the flat tail from
-    # reading as the engine leaving the closed form.
-    # Stop the axis a factor 3 under the floor: below that the points are pure noise and a wider
-    # axis only makes the excursions look like structure. Take the floor over the equilibrated
-    # snapshots: the IC here is a δ-function in p, so sem_px[1] is exactly 0 and a plain
-    # `minimum` would put the axis bottom at 0 and collapse the log scale.
+    # The current decays exponentially until it reaches its standard error, drawn as a band, so the
+    # rate is fitted only over `sel` (⟨p_x⟩ above 10 % of its initial value). The axis stops a factor
+    # 3 below the band. The first snapshot is left out of the minimum because the initial condition
+    # is a δ-function in p and sem_px[1] = 0.
     pxlo = minimum(@view sem_px[2:end]) / 3
     pb = plot(t ./ τ_drag, max.(px, pxlo); m = :circle, c = :firebrick, yscale = :log10,
               xlabel = "t / τ_drag", ylabel = "⟨p_x⟩ [GeV]", label = "engine",

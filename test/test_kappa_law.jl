@@ -1,20 +1,16 @@
 #!/usr/bin/env julia
-# ==============================================================================
-# test_kappa_law.jl — gates for κ_L(p, T) ≠ κ_T(p, T) (`kappa_law`, src/kappa_law.jl; 2026-10-24).
+# test_kappa_law.jl: momentum-dependent, anisotropic diffusion κ_L(p, T), κ_T(p, T) (src/kappa_law.jl).
 #
-#   K1  the Green–Kubo ℓ = 1 solver: R = 1 for constant κ (d = 2, 3; three T), converged in K
-#   K2  Jüttner stationary under two non-constant laws (falling isotropic; anisotropic κ_L ≠ κ_T),
-#       ⟨p²⟩ and ⟨E⟩ against the exact Jüttner — and the negative control: the same step with the
-#       naive drift κ_L/(2TE) (no −∂_j B_ij) visibly leaves it
-#   K3  a constant law (g = 1, norm = :none) reproduces the shipped constant-κ kernel particle by
-#       particle (to rounding) through the full driver on a flowing fireball, proper_time_kicks off and on
-#   K4  the measured spatial diffusion (MSD slope, static box) equals D_sT/T under :green_kubo and
-#       does not under :rest — the normalisation is what the label says
-#   K5  every combination the law would be ignored in is refused
-#   K6  (CUDA only) the GPU kernel equals the CPU kernel to rounding on the same inputs
+#   K1  The Green–Kubo ℓ = 1 solver gives R = 1 for constant κ (d = 2, 3) and is converged in K.
+#   K2  The Jüttner is stationary under a falling isotropic and an anisotropic law, in ⟨p²⟩ and ⟨E⟩.
+#       Control: with the naive drift κ_L/(2TE), without −∂_j B_ij, the ensemble leaves it.
+#   K3  A constant law (g = 1, norm = :none) reproduces the constant-κ kernel per particle through the
+#       driver on a flowing medium, with proper_time_kicks off and on.
+#   K4  D_s from the MSD slope in a static box equals D_sT/T under :green_kubo and does not under :rest.
+#   K5  Every combination in which the law would be ignored is refused.
+#   K6  The GPU kernel equals the CPU kernel to rounding on the same inputs (CUDA only).
 #
-#   julia --project=Julia Julia/LangevInMedium.jl/test/test_kappa_law.jl
-# ==============================================================================
+#   julia --project=. test/test_kappa_law.jl
 ENV["LIM_QUIET"] = "1"
 using Test, Random, Statistics, Bessels
 const HAVE_CUDA = try                     # before `using LangevInMedium`, so the Requires hook fires
@@ -33,7 +29,7 @@ const DST = 0.2
 
 Econ(p) = sqrt(M^2 + p^2)
 const CONST = KappaLaw((p, T) -> 1.0)
-"falling isotropic law (KD's T-matrix-like shape): κ falls by 3 from rest to high p on a 2 GeV scale"
+"falling isotropic law: κ falls by 3 from rest to high p on a 2 GeV scale"
 fall(p, T) = 1 / 3 + (2 / 3) / (1 + (p / 2.0)^2)
 "anisotropic, κ_L rising faster than κ_T (the pQCD ordering)"
 gLa(p, T) = 1 + 1.0 * p^2 / M^2
@@ -53,7 +49,7 @@ Kx(n, z) = Bessels.besselkx(n, z)
 juttner_p2(T) = 3M * T * Kx(3, M / T) / Kx(2, M / T)
 juttner_E(T)  = 3T + M * Kx(1, M / T) / Kx(2, M / T)
 
-# --- K2 helper: the momentum step alone in a uniform box (kernels called directly) -------------
+# --- K2: the momentum step alone in a uniform box (kernels called directly) ---
 function box_run(table, N, steps, Δt; seed = 7)
     Random.seed!(seed)
     P = juttner3(N, T0)
@@ -71,7 +67,7 @@ function box_run(table, N, steps, Δt; seed = 7)
     return mean(p2), std(p2) / sqrt(N), mean(sqrt.(p2 .+ M^2)), std(sqrt.(p2 .+ M^2)) / sqrt(N)
 end
 
-# --- a small flowing fireball for the driver-level gates -----------------------------------------
+# --- a small flowing medium for the driver-level gates ---
 xg = collect(range(0.0, 12.0; length = 61)); tg = collect(range(0.4, 3.0; length = 27))
 Tfb = [max(0.16, 0.42 * exp(-x^2 / 40) * (0.4 / t)^(1 / 3)) for x in xg, t in tg]
 Vfb = [0.6 * tanh(x / 6) * (1 - exp(-(t - 0.4))) for x in xg, t in tg]
@@ -88,7 +84,7 @@ Vfb = [0.6 * tanh(x / 6) * (1 - exp(-(t - 0.4))) for x in xg, t in tg]
     @test abs(Ra / Rb - 1) < 1e-4
     Rf = kappa_green_kubo_ratio(fall, fall, M, T0; d = 3)
     @info "K1" R_fall = Rf R_aniso = Rb
-    @test Rf > 1.03            # falling κ ⇒ larger D_s than κ(0) says — K4 needs this to discriminate
+    @test Rf > 1.03            # a falling κ gives a larger D_s than κ(0), which K4 relies on
 end
 
 @testset "K2 Jüttner stationary; the naive drift is not" begin
@@ -102,12 +98,12 @@ end
         @test abs(E / EJ - 1) < 4σE / EJ + 5e-4
         tabn = build_kappa_table(law, M, 3; Tmin = T0, Tmax = T0, drift = :naive)
         p2n, σn, _, _ = box_run(tabn, N, steps, Δt)
-        @info "K2 $name (naive drift — control)" p2_rel = p2n / p2J - 1 sigma = σn / p2J
+        @info "K2 $name (naive drift, control)" p2_rel = p2n / p2J - 1 sigma = σn / p2J
         @test abs(p2n / p2J - 1) > 10 * (σn / p2J + 2e-3)
     end
 end
 
-@testset "K3 constant law ≡ the shipped kernel, particle by particle (driver, flowing)" begin
+@testset "K3 a constant law equals the constant-κ kernel per particle (driver, flowing)" begin
     N = 4000
     Random.seed!(11)
     x0 = 2.5 .* randn(2, N); p0 = juttner3(N, 0.3)
@@ -169,7 +165,7 @@ end
     @test_throws ErrorException KappaLaw(gLa; norm = :foo)
     # κ_L(0) ≠ κ_T(0) is not a law
     @test_throws ErrorException build_kappa_table(KappaLaw((p, T) -> 1.0, (p, T) -> 2.0), M, 3; Tmin = 0.2, Tmax = 0.3)
-    @test call(dimensions = 2) isa Tuple                     # and the legal call runs
+    @test call(dimensions = 2) isa Tuple                     # the legal call runs
 end
 
 end
@@ -199,5 +195,5 @@ if HAVE_CUDA
     end
 end
 else
-    @warn "K6 skipped: CUDA not functional — the GPU kernel is NOT checked"
+    @warn "K6 skipped: CUDA not functional, the GPU kernel is not checked"
 end

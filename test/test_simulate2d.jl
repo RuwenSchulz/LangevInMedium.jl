@@ -1,28 +1,15 @@
-# =================================================================================================
-# test/test_simulate2d.jl — END TO END on a 2-D background.
+# test_simulate2d.jl: the driver on a 2-D background.
 #
-# Step 3. Steps 1 and 2 pinned the lookup (test_background3d.jl) and the boost kernels
-# (test_boost2d.jl). This runs the actual driver: `simulate_ensemble_bulk` handed a 3-element
-# SpaceTimeGrid, a T[x,y,t] table and the flow as a vector pair (u^x, u^y).
+# `simulate_ensemble_bulk` is given a 3-element grid, a T[x, y, t] table and the flow as a pair (u^x, u^y). On a
+# radial background it must reproduce the radial run. Both runs draw the same random numbers in the same order,
+# so they differ only through the interpolants (v(r, t) bilinear, (u^x, u^y)(x, y, t) trilinear). The test compares
+# ensemble moments and requires the difference to fall under refinement.
 #
-# The test that matters is the first one. Hand the 2-D path a background that is radial and it must
-# reproduce the shipped radial run. Everything published by this package runs through that path, so
-# an end-to-end agreement is what says the generalisation did not quietly change the dynamics --
-# not the boost alone, but the drag, the noise, the streaming and the p_z completion together.
-#
-# It is a stochastic comparison. Both runs draw the same random numbers in the same order (same
-# seed, same kernels, same call sequence), so the agreement is limited only by the difference
-# between the two interpolants -- v(r,t) bilinear versus (u^x,u^y)(x,y,t) trilinear, whose hypot is
-# not the interpolant of the magnitude. That is ~1e-3 at usable grids, exactly as test_boost2d
-# measured, and it converges under refinement. So the assertion is on ensemble moments at a
-# tolerance set by that, plus a convergence check -- never bit-identity, which is not available.
-#
-# Run: julia --project=Julia Julia/LangevInMedium.jl/test/test_simulate2d.jl
-# =================================================================================================
+#   julia --project=. test/test_simulate2d.jl
 
 using Test, Printf, Random
 
-# CUDA is optional: the GPU end-to-end testset below is skipped without a device, and says so.
+# CUDA is optional. The GPU testset is skipped without a device.
 const HAVE_CUDA = try
     @eval using CUDA
     Base.invokelatest(() -> CUDA.functional())
@@ -30,8 +17,6 @@ catch
     false
 end
 
-# `using` the package rather than including the source: this file needs CUDA for the GPU
-# testset, and CUDA lives in the Julia project environment.
 using LangevInMedium
 
 const M    = 1.5
@@ -39,7 +24,7 @@ const DsT  = 0.2
 const TAU0 = 0.6
 const TAUF = 3.0
 
-"""A radial fireball, tabulated as v(r,t) AND as the vector (u^x,u^y)(x,y,t)."""
+"""A radial medium, tabulated as v(r,t) and as the vector (u^x,u^y)(x,y,t)."""
 function backgrounds(; nr = 81, nxy = 161, nt = 21, rmax = 10.0)
     rs = collect(range(0.0, rmax; length = nr))
     ts = collect(range(TAU0, TAUF; length = nt))
@@ -79,8 +64,7 @@ function run_case(grid, Tfield, Vfield, x0, p0; backend = CPUBackend(), kw...)
         x_init = x0, p_init = p0, kw...)
 end
 
-# the driver returns (time_points, momenta_snapshots, position_snapshots), each snapshot list a
-# Vector of matrices -- not a 3-D array, which is what this test first assumed.
+# the driver returns (time_points, momenta, positions), each snapshot list a Vector of matrices
 moments(res) = begin
     mom = res[2][end]; pos = res[3][end]
     (p2 = sum(abs2, mom)/size(mom,2), x2 = sum(abs2, pos)/size(pos,2),
@@ -89,7 +73,7 @@ end
 
 @testset "simulate_ensemble_bulk on a 2-D background" begin
 
-    @testset "1. a RADIAL 2-D background reproduces the shipped radial run" begin
+    @testset "1. a radial 2-D background reproduces the radial run" begin
         errs = Float64[]
         for nref in (1, 2)
             rs, ts, T2, V2, xs, ys, T3, UX, UY = backgrounds(; nr = 80*nref+1, nxy = 160*nref+1)
@@ -104,18 +88,18 @@ end
         end
         @test errs[1] < 5e-3
         @test errs[2] < errs[1]
-        @printf("  ⇒ agrees to %.1e and IMPROVES on refinement (%.2fx) => interpolation, not dynamics\n",
+        @printf("  agrees to %.1e and improves %.2fx on refinement\n",
                 errs[2], errs[1]/errs[2])
     end
 
-    @testset "2. an elliptic flow is NOT the radial answer" begin
-        # If the driver silently ignored the vector field, test 1 would still pass.
+    @testset "2. an elliptic flow differs from the radial one" begin
+        # A driver that ignored the vector field would pass test 1.
         rs, ts, T2, V2, xs, ys, T3, UX, UY = backgrounds()
         EX = similar(UX); EY = similar(UY)
         for (i, x) in enumerate(xs), (j, y) in enumerate(ys), (k, t) in enumerate(ts)
             r = hypot(x, y)
             s = r < 1e-12 ? 0.0 : 1.0
-            # 30% stronger push along x than along y: a genuine m = 2 flow field
+            # a stronger push along x than along y, an m = 2 flow field
             EX[i,j,k] = s * UX[i,j,k] * 1.30
             EY[i,j,k] = s * UY[i,j,k] * 0.70
         end
@@ -129,26 +113,22 @@ end
 
     @testset "3. GPU end to end on a 2-D background" begin
         if !HAVE_CUDA
-            @warn "CUDA not functional — the 2-D GPU driver run is SKIPPED (kernel-level parity is still covered by P10 in test_kernel_parity.jl)"
+            @warn "CUDA not functional: the 2-D GPU driver run is skipped (P10 in test_kernel_parity.jl covers the kernels)"
         else
             rs, ts, T2, V2, xs, ys, T3, UX, UY = backgrounds()
-            # a flow with a real m=2 component, so the run exercises the vector path rather than
-            # the radial special case
+            # a flow with an m = 2 component
             EX = [UX[i,j,k]*1.25 for i in eachindex(xs), j in eachindex(ys), k in eachindex(ts)]
             EY = [UY[i,j,k]*0.75 for i in eachindex(xs), j in eachindex(ys), k in eachindex(ts)]
             x0, p0 = ic(8000)
             c = run_case((xs, ys, ts), T3, (EX, EY), x0, p0)
             g = run_case((xs, ys, ts), T3, (EX, EY), x0, p0; backend = GPUBackend())
 
-            # snapshot 1 is the lab-frame boost of the seeded state: fully deterministic, so it
-            # must agree to round-off on both backends. This is the part that would expose a
-            # wrong index, a wrong direction or an untransferred table.
+            # snapshot 1 is the boosted initial state, deterministic on both backends
             d1 = maximum(abs.(Array(g[2][1]) .- c[2][1]))
             @printf("  snapshot 1 (deterministic): max |gpu - cpu| = %.3e\n", d1)
             @test d1 < 1e-12
 
-            # the evolved state can only be compared statistically -- CURAND is unseedable, so the
-            # two runs draw different noise. The corpus uses the same 3%% convention.
+            # the evolved states use different noise and are compared statistically
             mc, mg = moments(c), moments(g)
             rp = abs(mc.p2 - mg.p2)/mc.p2; rx = abs(mc.x2 - mg.x2)/mc.x2
             @printf("  evolved: <p^2> cpu %.5f gpu %.5f (%.2f%%)   <x^2> cpu %.4f gpu %.4f (%.2f%%)\n",
@@ -166,7 +146,7 @@ end
         @test_throws ErrorException run_case((xs, ys, ts), T3, V2, x0, p0)
         # grids that do not match the table
         @test_throws ErrorException run_case((xs, ys[1:end-1], ts), T3, (UX, UY), x0, p0)
-        # V2Evolution double-counts the anisotropy a 2-D background already carries
+        # V2Evolution would double-count the anisotropy of a 2-D background
         @test_throws ErrorException run_case((xs, ys, ts), T3, (UX, UY), x0, p0;
                                              V2Evolutionn = V2, psi2 = 0.0)
         println("  shape, vector-flow, grid-match and V2 double-count all refused")

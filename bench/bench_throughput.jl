@@ -1,22 +1,19 @@
 #!/usr/bin/env julia
-# ==============================================================================================
-# bench_throughput.jl — where the wall clock goes.
+# bench_throughput.jl: wall time of the CPU and GPU paths
 #
-# Particle-steps per second for the CPU and GPU paths over the production kwarg axes, plus the
-# three host-side phases that the campaign notes blame for most of a batch (the FONLL rejection
-# sampler, the per-step Gaussian draw, the snapshot save). No BenchmarkTools: min of 3 `@elapsed`
-# after one warm-up. Writes a markdown table to bench/results/throughput_<date>.md.
-# The CPU/GPU model is recorded (it is what the numbers mean); the machine name is not.
+# Time per particle and step for both backends, over N, the number of momentum rows, `relativistic`
+# and the collision mode. Also three host-side phases: the FONLL sampler, the Gaussian draw per step
+# and the snapshot save. Each time is the minimum of three `@elapsed` after one warm-up call. The
+# table goes to bench/results/throughput_<date>.md together with the CPU and GPU model.
 #
-#   julia --project=Julia Julia/LangevInMedium.jl/bench/bench_throughput.jl           (LIM_NOGPU=1 to skip the GPU)
-#   LIM_BENCH_QUICK=1 ...                                                               (N ≤ 1e5 only)
-# ==============================================================================================
+#   julia --project=. bench/bench_throughput.jl        (LIM_NOGPU=1 skips the GPU)
+#   LIM_BENCH_QUICK=1 ...                              (N ≤ 1e5 only)
 include(joinpath(@__DIR__, "bench_common.jl"))
 using Dates
 const HAVE_GPU = gpu_available()
 const QUICK = get(ENV, "LIM_BENCH_QUICK", "0") == "1"
 const M, DST = 1.5, 0.11634
-const STEPS = (100, 400)          # two step counts ⇒ marginal cost per particle-step and fixed per-call overhead
+const STEPS = (100, 400)          # two step counts give the marginal cost per particle-step and the fixed cost per call
 const NS = QUICK ? (10_000, 100_000) : (10_000, 100_000, 1_000_000)
 
 function flow_fields(; t0 = 0.4, tf = 1.0)
@@ -35,10 +32,10 @@ end
 rows = String[]
 push!(rows, "| backend | N | momentum rows | relativistic | mode | wall [s] (steps) | wall [s] (steps) | marginal ns/particle-step | fixed per call [s] |")
 push!(rows, "|---|---|---|---|---|---|---|---|---|")
-println("── engine throughput ($(STEPS[1]) and $(STEPS[2]) steps, dt=2e-3, flowing background, 2 snapshots) ──")
+println("--- engine throughput ($(STEPS[1]) and $(STEPS[2]) steps, dt=2e-3, flowing background, 2 snapshots) ---")
 for backend in (HAVE_GPU ? (CPUBackend(), GPUBackend()) : (CPUBackend(),)), N in NS,
     pdim in (2, 3), rel in (true, false), mode in (:langevin, :rta)
-    backend isa CPUBackend && N == 1_000_000 && mode == :rta && continue   # CPU rejection sampler: minutes; not informative
+    backend isa CPUBackend && N == 1_000_000 && mode == :rta && continue   # the CPU rejection sampler would take minutes
     rng = MersenneTwister(1); x0 = 3.0 .* randn(rng, 2, N); p0 = 0.8 .* randn(rng, 2, N)
     f(steps) = () -> run_fields(backend, FIELDS...; M, DsT = DST, N, dt = 2e-3, tfinal = steps * 2e-3, save = steps * 1e-3,
                                 x0, p0, seed = 2, momentum_dimensions = pdim, relativistic = rel, collision_mode = mode)
@@ -51,7 +48,7 @@ for backend in (HAVE_GPU ? (CPUBackend(), GPUBackend()) : (CPUBackend(),)), N in
     push!(rows, "| $(nameof(typeof(backend))) | $N | $pdim | $rel | $mode | $(fmt(t1; d=3)) ($(st[1])) | $(fmt(t2; d=3)) ($(st[2])) | $(fmt(1e9*marg; d=1)) | $(fmt(fixed; d=2)) |")
 end
 
-println("── host-side phases ──")
+println("--- host-side phases ---")
 host = String[]
 push!(host, "| phase | N | wall [s] | note |"); push!(host, "|---|---|---|---|")
 let N = 100_000
@@ -62,7 +59,6 @@ let N = 100_000
         @printf("  FONLL sampler cartesian=%-5s N=%d  %7.3f s   (%.2f µs/particle)\n", cart, N, t, 1e6 * t / N)
         push!(host, "| FONLL sampler, cartesian=$cart | $N | $(fmt(t; d=3)) | $(fmt(1e6*t/N; d=2)) µs/particle; Gaussian σ_r≈3.9 fm in r≤20 fm |")
     end
-    # rejection acceptance of the Cartesian sampler at production geometry: fireball σ ≈ 3.9 fm, rmax = 20 fm
     for pdim in (2, 3)
         ξ = zeros(pdim, N)
         t = best3(() -> randn!(ξ))
@@ -89,7 +85,7 @@ open(out, "w") do io
     println(io, "# LangevInMedium throughput — $(Dates.format(now(), "yyyy-mm-dd"))\n")
     println(io, "Julia $(VERSION), threads $(Threads.nthreads()), CPU $(Sys.cpu_info()[1].model)",
             HAVE_GPU ? ", GPU $(Base.invokelatest(() -> CUDA.name(CUDA.device())))" : ", no GPU", "\n")
-    println(io, "Engine: $(STEPS[1]) and $(STEPS[2]) steps at dt = 2e-3 on a flowing Gaussian fireball, two snapshots, particles injected (no sampler). ",
+    println(io, "Engine: $(STEPS[1]) and $(STEPS[2]) steps at dt = 2e-3 on a flowing Gaussian background, two snapshots, particles injected (no sampler). ",
             "Marginal cost = (t₄₀₀ − t₁₀₀)/(300·N); fixed = per-call overhead (allocation, spline build, upload/download, cleanup).\n")
     foreach(r -> println(io, r), rows); println(io); println(io, "## Host-side phases\n"); foreach(r -> println(io, r), host)
 end

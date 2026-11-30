@@ -1,14 +1,14 @@
-# Shared helpers for the LangevInMedium bench suite. `include`d by the bench_*.jl scripts.
+# Shared helpers for the benchmarks, included by the bench_*.jl scripts.
 using Random, Statistics, LinearAlgebra, Printf
 using LangevInMedium
 
-LangevInMedium.LV_TAUN_SCALE[] == 1.0 || error("LV_TAUN_SCALE = $(LangevInMedium.LV_TAUN_SCALE[]) ≠ 1 — benches are defined at scale 1")
+LangevInMedium.LV_TAUN_SCALE[] == 1.0 || error("LV_TAUN_SCALE = $(LangevInMedium.LV_TAUN_SCALE[]) ≠ 1, the benchmarks are defined at scale 1")
 
-const HBARC = LangevInMedium.GevInvTofm          # the package's own ħc, not a private copy
+const HBARC = LangevInMedium.GevInvTofm          # ħc [GeV fm], as in the package
 const RESULTS = joinpath(@__DIR__, "results")
 mkpath(RESULTS)
 
-"Try to load CUDA; return true iff the GPU path is usable."
+"Try to load CUDA. Returns true if the GPU path is usable."
 function gpu_available()
     get(ENV, "LIM_NOGPU", "0") == "1" && return false
     try
@@ -63,7 +63,8 @@ function jmean(g, M, T, d)
     num / den
 end
 
-# PASS/FAIL bookkeeping — top-level globals, mutated through functions only (soft-scope trap).
+# PASS/FAIL bookkeeping. GATES is changed only inside functions, because an assignment in a
+# top-level loop would create a new local variable.
 const GATES = Tuple{Bool,String}[]
 function gate!(ok::Bool, label::AbstractString)
     push!(GATES, (ok, String(label)))

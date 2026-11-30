@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-title: "LangevInMedium.jl — relativistic Langevin dynamics of heavy quarks in an evolving medium"
+title: "LangevInMedium.jl: relativistic Langevin dynamics of heavy quarks in an evolving medium"
 message: "If you use this software, please cite it using these metadata."
 type: software
 authors:
@@ -24,15 +24,13 @@ abstract: >-
   hydrodynamic background using relativistic Langevin dynamics. Each step boosts
   every particle into the local fluid rest frame, applies the exact
   Ornstein-Uhlenbeck propagator for the drag together with the matching Einstein
-  noise, boosts back, and streams the positions. Because the propagator is the
-  exact OU solution rather than an Euler step, the stationary variance is
-  realised at any step size. The drag and the noise are tied by the
-  fluctuation-dissipation relation, and the effective rate carries the
-  relativistic factor m/E* that makes the stationary state Juettner rather than
-  Maxwellian. It runs on CPU and CUDA, and its gates are judged against closed
-  forms - the Juettner second moment, the l=1 decay rate, the exact Juettner
+  noise, boosts back, and streams the positions. There is no stability limit on
+  the step size. Drag and noise satisfy the fluctuation-dissipation relation,
+  and the effective rate carries the factor m/E*, for which the Juettner
+  distribution is stationary. It runs on CPU and CUDA. The tests compare with
+  closed forms: the Juettner second moment, the l=1 decay rate, the Juettner
   momentum distribution, and the spatial diffusion constant from the
-  mean-square displacement - not against the code itself.
+  mean-square displacement.
 keywords:
   - heavy-quark diffusion
   - relativistic Langevin dynamics

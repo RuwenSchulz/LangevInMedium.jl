@@ -11,24 +11,8 @@ export append_thermal_pz, append_comoving_pz, append_pz, sample_pz_conditional_j
 """
     _cumtrapz(y, x) -> Vector{Float64}
 
-Cumulative trapezoid of `y` over the actual nodes `x`: `out[1] = 0`, `out[k] = ∫_{x₁}^{x_k} y dx`.
-
-Fixed 2026-09-02 — this replaces `cumsum(y) * mean(diff(x))` throughout the FONLL sampler.
-That form is a right-Riemann sum with one constant spacing, which is two separate errors: it is
-only first order even on a uniform grid, and on a non-uniform grid it is simply the wrong
-quadrature, so refinement cannot fix it. Measured against the exact ⟨p⟩ of `P(p) ∝ p·f(p)` with a
-FONLL-like `(1+(p/2.1)²)^(−3.1)` (`test_limits_and_contracts.jl` L6):
-
-| p grid over [0, 10] | old (Riemann) | new (trapezoid) |
-|---|---|---|
-| uniform, np = 100 | −3.14 % | +0.05 % |
-| uniform, np = 300 (production) | **−1.08 %** | **−0.02 %** |
-| uniform, np = 1200 | −0.29 % | −0.03 % |
-| log-spaced, 300 | **−44.6 %** | −0.01 % |
-
-This moves every FONLL initial condition in the tree by ≈ 1 % in ⟨p_T⟩ (the production grid is
-np = 300, pmax = 10). It is a bias on the IC, so it partly cancels in a ratio that carries the same
-IC top and bottom. Six of the ten `regression_corpus.jl` hashes were regenerated for it.
+Cumulative trapezoid of `y` over the nodes `x`: `out[1] = 0`, `out[k] = ∫_{x₁}^{x_k} y dx`. The grid
+may be non-uniform.
 """
 function _cumtrapz(y::AbstractVector, x::AbstractVector)
     n = length(y)
@@ -53,19 +37,10 @@ function _trapz_weights(x::AbstractVector)
 end
 
 """
-Normalise a cumulative array into a strictly increasing CDF on [0, 1] (or return `nothing` if the
-distribution is empty).
+    _to_cdf!(c)
 
-The nudge that breaks ties must be scaled to the value, not absolute. This used to read
-`max(c[k], c[k-1] + eps(Float64))`, and `eps(Float64)` is an absolute 2.2e-16: for any cumulative
-above ≈10³ the sum is not representable as a distinct float, `max` returns `c[k-1]`, and the
-result is flat exactly where the guard was supposed to bite. Measured 2026-09-15 on a FONLL-shaped
-density with a hard cutoff at 5 GeV, 300 nodes: **149 tied knots at every overall scale ≥ 10³**,
-against 0 at scale 1 — and the "strictly increasing" in this docstring was false. It changed no
-result (the ties fall in the zero-density tail, `LinearInterpolation` handles the flat region, and
-the sampled ⟨p⟩ was bit-identical across scales 1 → 10⁹), which is why nothing caught it; it would
-matter the moment a tie landed in a populated region. `nextfloat` is the smallest distinguishable
-step at whatever magnitude `c[k-1]` happens to have, so the guard now bites at every scale.
+Normalise a cumulative array into a strictly increasing CDF on [0, 1], or return `nothing` if the
+distribution is empty. Ties are broken with `nextfloat`, which is a distinct value at any magnitude.
 """
 function _to_cdf!(c::Vector{Float64})
     n = length(c)
@@ -82,23 +57,22 @@ end
 """
     sample_particles_from_FONLL(r_grid, p_grid, f, N; cartesian_spatial_sampling=false) -> (x, p)
 
-Draw `N` particles from a tabulated initial phase-space density `f[p_index, r_index]` (an
-`(Nr, Np)` table is transposed automatically). Returns lab positions `x` `(2, N)` and
-transverse momenta `p` `(2, N)` with isotropic azimuth; |p| is drawn from the conditional
-`P(p | r) ∝ p·f(r, p)` by inverse CDF on the nearest tabulated `r`.
+Draw `N` particles from a tabulated initial phase-space density `f[p_index, r_index]` (an `(Nr, Np)`
+table is transposed). Returns lab positions `x` `(2, N)` and transverse momenta `p` `(2, N)` with
+isotropic azimuth. |p| is drawn from the conditional `P(p | r) ∝ p·f(r, p)` by inverse CDF on the
+nearest tabulated `r`.
 
-Spatial sampling: `cartesian_spatial_sampling = true` rejection-samples `(x, y)` uniformly in the
-disc `r ≤ r_grid[end]` against `n(r) = ∫p f dp` — no `r → 0` grid artefacts, but the acceptance is
-the fireball's area fraction of the disc (a few % for a Pb+Pb profile in a 20 fm disc); `false`
-inverse-CDF samples `P(r) ∝ r·n(r)` on the grid. Uses the global RNG (`Random.seed!`).
+With `cartesian_spatial_sampling = true` the position is sampled by rejection, uniformly in the disc
+`r ≤ r_grid[end]` against `n(r) = ∫p f dp`. This has no grid artefacts at `r → 0`, but the acceptance
+is the fraction of the disc the medium fills, a few per cent for a Pb+Pb profile in a 20 fm disc. With
+`false` the radius is drawn from `P(r) ∝ r·n(r)` on the grid by inverse CDF. Uses the global RNG
+(`Random.seed!`).
 """
 function sample_particles_from_FONLL(r_grid, p_grid, f_HQ_init_FONLL, N_samples::Int;
                                      n_cdf_points=500,
                                      cartesian_spatial_sampling::Bool=false)
 
-    # 1. Normalize full PDF: P(r,p) ∝ r * p * f(r,p)
-    # Expect f_HQ_init_FONLL to be indexed as f[p_index, r_index] (Np × Nr).
-    # If user passes Nr × Np, transpose it for robustness.
+    # P(r, p) ∝ r·p·f(r, p), with f indexed as f[p_index, r_index]
     Nr = length(r_grid)
     Np = length(p_grid)
     f = f_HQ_init_FONLL
@@ -110,16 +84,12 @@ function sample_particles_from_FONLL(r_grid, p_grid, f_HQ_init_FONLL, N_samples:
         end
     end
 
-    # 2026-09-02: every quadrature below is a trapezoid on the actual nodes (`_cumtrapz` /
-    # `_trapz_weights`). It used to be `cumsum(·) * mean(diff(grid))`, a right-Riemann sum on an
-    # assumed-uniform grid — first order where the grid IS uniform and simply wrong where it is not.
-    # See the `_cumtrapz` docstring for the measured table.
+    # All quadratures are trapezoids on the actual nodes, so the grids may be non-uniform.
     r_nodes = collect(Float64, r_grid)
     p_nodes = collect(Float64, p_grid)
-    wp = _trapz_weights(p_nodes)          # ∫dp weights, used for every marginal over p
+    wp = _trapz_weights(p_nodes)          # ∫dp weights
 
-    # --- Precompute conditional CDFs for p|r (needed by both sampling modes) ---
-    # Build P(p|r) ∝ p * f(r,p) for each r
+    # conditional CDFs P(p | r) ∝ p·f(r, p) for each r, used by both sampling modes
     P_p_given_r = @. p_grid .* f  # shape (Np, Nr), unnormalized
     inverse_cdf_p_given_r = Vector{Any}(undef, Nr)
     for i in 1:Nr
@@ -136,21 +106,17 @@ function sample_particles_from_FONLL(r_grid, p_grid, f_HQ_init_FONLL, N_samples:
     p_matrix = zeros(2, N_samples)
 
     if cartesian_spatial_sampling
-        # =====================================================================
-        # Cartesian (x,y) rejection sampling — no grid artifacts at r→0
-        # =====================================================================
-        # P(x,y) ∝ n_spatial(√(x²+y²))  (no geometric r factor in Cartesian)
+        # Cartesian rejection sampling: P(x, y) ∝ n(√(x² + y²))
 
         rmax = Float64(last(r_grid))
 
-        # Marginal spatial density on radial grid: n_spatial(r) = ∫ p f(r,p) dp  (trapezoid in p)
+        # n(r) = ∫ p f(r, p) dp on the radial grid
         f_spatial = vec(P_p_given_r' * wp)               # length Nr
 
-        # Interpolate onto arbitrary r
         r_grid_vec = r_nodes
         f_spatial_interp = LinearInterpolation(r_grid_vec, f_spatial, extrapolation_bc=0.0)
 
-        # Envelope for rejection: maximum of n_spatial(r) over the grid
+        # rejection envelope
         f_max = maximum(f_spatial) + eps()
 
         n_accepted = 0
@@ -159,12 +125,12 @@ function sample_particles_from_FONLL(r_grid, p_grid, f_HQ_init_FONLL, N_samples:
 
         while n_accepted < N_samples
             n_trials += 1
-            # Uniform proposal in the square [-rmax, rmax]²
+            # uniform proposal in [−rmax, rmax]²
             x = rmax * (2*rand() - 1)
             y = rmax * (2*rand() - 1)
             r = sqrt(x^2 + y^2)
 
-            # Reject points outside the disk or by density ratio
+            # reject outside the disc or by the density ratio
             if r > rmax
                 continue
             end
@@ -175,7 +141,7 @@ function sample_particles_from_FONLL(r_grid, p_grid, f_HQ_init_FONLL, N_samples:
             n_accepted += 1
             x_matrix[:, n_accepted] .= (x, y)
 
-            # --- Sample p|r using the conditional CDF ---
+            # p | r from the conditional CDF
             r = clamp(r, first(r_grid), last(r_grid))
             j = searchsortedlast(r_grid_vec, r)
             j = clamp(j, 1, Nr)
@@ -188,27 +154,23 @@ function sample_particles_from_FONLL(r_grid, p_grid, f_HQ_init_FONLL, N_samples:
               "(efficiency = $(round(100*n_accepted/n_trials; digits=1))%)"
 
     else
-        # =====================================================================
-        # Original polar (r,φ) spatial sampling
-        # =====================================================================
+        # polar sampling
         P_rp = @. r_grid' .* p_grid .* f  # shape (Np, Nr)
 
-        # Marginal PDF for r: integrate over p with the trapezoid weights, then a cumulative
-        # trapezoid over the r nodes. (The overall normalisation cancels in `_to_cdf!`, so the
-        # separate Z is gone; the zero-distribution guard it carried is kept below.)
+        # marginal P(r): trapezoid over p, then a cumulative trapezoid over r
         P_r = vec(P_rp' * wp)
         cdf_r = _to_cdf!(_cumtrapz(P_r, r_nodes))
         cdf_r === nothing && error("Distribution normalization is zero.")
         inverse_cdf_r = LinearInterpolation(cdf_r, r_nodes, extrapolation_bc=Flat())
 
         for i in 1:N_samples
-            # Sample r, φ
+            # r, φ
             r = inverse_cdf_r(rand())
             r = clamp(r, first(r_grid), last(r_grid))
             φ = 2π * rand()
             x_matrix[:, i] .= (r * cos(φ), r * sin(φ))
 
-            # Sample p|r, φ_p
+            # p | r, φ_p
             j = searchsortedlast(r_grid, r)
             j = clamp(j, 1, length(r_grid))
             p_mag = inverse_cdf_p_given_r[j](rand())
@@ -220,82 +182,72 @@ function sample_particles_from_FONLL(r_grid, p_grid, f_HQ_init_FONLL, N_samples:
     return x_matrix, p_matrix
 end
 
-
 function sample_initial_particles_at_origin_no_position!(initial_condition,
     p0, dimensions, N_particles)
-
 
     function sample_bimodal_p_vectors(dimensions, N_particles;
         μ1=1.0, μ2=2.0, σ=0.2,
         weight1=0.5, pmin=0.1, pmax=5.0)
 
-        # Bimodal magnitude distribution
+        # bimodal distribution of |p|
         d1 = Truncated(Normal(μ1, σ), pmin, pmax)
         d2 = Truncated(Normal(μ2, σ), pmin, pmax)
         mix = MixtureModel([d1, d2], [weight1, 1 - weight1])
         p_mags = rand(mix, N_particles)
 
-        # Sample random directions
+        # random directions
         momenta = zeros(Float64, dimensions, N_particles)
         for i in 1:N_particles
         dir = randn(dimensions)
-        dir ./= norm(dir)  # normalize to unit vector
+        dir ./= norm(dir)
         momenta[:, i] .= p_mags[i] * dir
         end
 
         return momenta
     end
 
-
     if initial_condition == "delta"
         rand_dirs = randn(Float64, dimensions, N_particles)
-        # Normalize columns (L2 norm across each particle's vector)
+        # unit vectors
         norms = sqrt.(sum(rand_dirs .^ 2, dims=1))
-        rand_dirs ./= norms  # Broadcasted division to normalize
+        rand_dirs ./= norms
         momenta = zeros(Float64, dimensions, N_particles)
         momenta .= p0 .* rand_dirs
     elseif initial_condition == "bimodal"
         momenta = sample_bimodal_p_vectors(dimensions, N_particles)
-  
-    else 
+
+    else
         error("Unknown initial condition: $initial_condition")
     end
-
 
     return momenta
 end
 
-# ═══════════════════════════════════════════════════════════════════════════════════════════════
-# three momentum components on a two-dimensional transverse plane  (2026-08-21)
+# --- three momentum components on a two-dimensional transverse plane ---
 #
-# Why. The engine's `dimensions` couples the spatial and the momentum dimensionality, so every
-# midrapidity run (positions in the transverse plane) evolved a two-component momentum. Drag and
-# noise are isotropic, so the equilibrium such a run relaxes to is the 2-D Jüttner on the measure
-# p dp dφ — a different kinetic theory from the 3-D one in which the hydrodynamic coefficients
-# (τ_n = D_s z K₃/K₂, κ) are matched. The drag η_D = T/(M D_s) is dimension-independent and was
-# always right; the derived current-relaxation rate is λ₁ η_D with
-#     λ₁ = ⟨(M/E) p²⟩/⟨p²⟩  =  K₂/K₃        in 3-D (exact identity)
-#                            ≠  K₂/K₃        in 2-D (5–12 % larger over z = 3.5–10),
-# so a 2-D ensemble compared against a 3-D τ_n carried a convention offset of that size
-# (AttractorHydro §setup, "5–9 % over this background"). `momentum_dimensions = 3` removes it:
-# a third momentum component lives on every particle, invariant under the transverse flow boost,
-# entering E* (drag, streaming, Cooper–Frye) and the isotropic kicks. Positions stay 2-D.
+# With `dimensions = 2` alone the particles carry two momentum components and relax to the 2-D
+# Jüttner distribution on p dp dφ. The hydrodynamic coefficients (τ_n = D_s z K₃/K₂, κ) are those of
+# the 3-D theory. The drag η_D = T/(M D_s) does not depend on the dimension, but the rate of the
+# diffusion current is λ₁ η_D with
+#     λ₁ = ⟨(M/E) p²⟩/⟨p²⟩  =  K₂/K₃        in 3-D,
+#                              5–12 % larger   in 2-D, over z = 3.5–10.
+# `momentum_dimensions = 3` adds a longitudinal component to every particle. It is invariant under the
+# transverse boost and enters E* (drag, streaming, Cooper–Frye) and the isotropic kicks. Positions stay
+# 2-D.
 #
-# Initial p_z. Given a sampled transverse momentum p_T, the thermal conditional at the local
-# temperature is  f(p_z | p_T) ∝ exp(−√(m_T² + p_z²)/T),  m_T = √(m² + p_T²)  — exact for a
-# Jüttner initial state, and the natural completion of a FONLL/boosted transverse IC (midrapidity).
-# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# Given a transverse momentum p_T, the thermal conditional at the local temperature is
+# f(p_z | p_T) ∝ exp(−√(m_T² + p_z²)/T) with m_T = √(m² + p_T²). It is exact for a Jüttner initial
+# state.
 
 """
     sample_pz_conditional_juttner(mT, T; rng) -> p_z
 
-One exact draw from f(p_z) ∝ exp(−√(m_T²+p_z²)/T). In the rapidity variable p_z = m_T sinh y the
-density is cosh(y)·exp(−a cosh y), a = m_T/T, and a Gaussian N(0, c/a) is a valid rejection
-envelope with acceptance probability cosh(y)·exp(−a(cosh y − 1) + a y²/(2c)) ≤ 1 whenever
-2a(1 − 1/c) ≥ 2, i.e. c ≥ a/(a−1): the log-derivative tanh y − a(1−1/c) y is then ≤ 0 for y ≥ 0,
-so the ratio peaks at y=0 where it equals one. Acceptance is ≈ 1/√c ≈ 70 % at c = 2.
-For a ≤ 1.05 (a bath hotter than the mass, not a heavy-quark regime) a wide Laplace envelope in
-p_z is used instead, valid since √(m_T²+p_z²) ≥ (m_T+|p_z|)/√2.
+One draw from f(p_z) ∝ exp(−√(m_T²+p_z²)/T). With p_z = m_T sinh y the density is
+cosh(y)·exp(−a cosh y), a = m_T/T. A Gaussian N(0, c/a) is a rejection envelope with acceptance
+cosh(y)·exp(−a(cosh y − 1) + a y²/(2c)), which is ≤ 1 for c ≥ a/(a−1): its log-derivative is at most
+tanh y − a(1−1/c) y ≤ 0 for y ≥ 0. The acceptance rate is ≈ 1/√c, about 70 % at c = 2.
+For a ≤ 1.05, a bath hotter than the mass, a Laplace envelope in p_z is used instead, valid since
+√(m_T²+p_z²) ≥ (m_T+|p_z|)/√2.
 """
 function sample_pz_conditional_juttner(mT::Float64, T::Float64; rng::AbstractRNG = Random.default_rng())
     (T > 0.0 && mT > 0.0) || return 0.0
@@ -311,7 +263,7 @@ function sample_pz_conditional_juttner(mT::Float64, T::Float64; rng::AbstractRNG
         end
         return 0.0
     else
-        # Laplace envelope g ∝ exp(−|p_z|/(√2 T)) ≥ exp(−√(m_T²+p_z²)/T)·exp(m_T/(√2T)) — loose but safe.
+        # Laplace envelope: exp(−√(m_T²+p_z²)/T) ≤ exp(−(m_T+|p_z|)/(√2 T))
         b = sqrt(2.0) * T
         @inbounds for _ in 1:1_000_000
             pz = -b * log(rand(rng)) * (rand(rng) < 0.5 ? -1.0 : 1.0)
@@ -325,17 +277,15 @@ end
 """
     append_thermal_pz(momenta, positions, m, T_of_r; antithetic=false, rng) -> momenta3
 
-Return a (3, N) copy of the (2, N) transverse `momenta` with a third row p_z drawn from the
-thermal conditional at the particle's local temperature `T_of_r(r)`, r = |x_⊥|. The input
-momenta must be local-rest-frame momenta (this is called before the initial lab boost).
-`antithetic = true` mirrors p_z across the (2i−1, 2i) pairs the samplers build, keeping the
-pairs exact reflections in all three components.
+Return a (3, N) copy of the (2, N) transverse `momenta` with a third row p_z drawn from the thermal
+conditional at the particle's local temperature `T_of_r(r)`, r = |x_⊥|. The momenta must be rest-frame
+momenta (the initial lab boost comes later). `antithetic = true` mirrors p_z across the (2i−1, 2i)
+pairs the samplers build.
 """
 function append_thermal_pz(momenta::AbstractMatrix, positions::AbstractMatrix, m::Real, T_of_r;
                            antithetic::Bool = false, rng::AbstractRNG = Random.default_rng(),
-                           # On a 2-D background the local temperature is not a function of the
-                           # radius, so `T_of_r` cannot express it. Supplying `T_of_xy(x, y)`
-                           # overrides it; absent, the radial path is bit-identical.
+                           # on a 2-D background the temperature depends on (x, y);
+                           # `T_of_xy(x, y)` then replaces `T_of_r`
                            T_of_xy = nothing)
     size(momenta, 1) == 2 || error("append_thermal_pz: expected 2 transverse momentum rows, got $(size(momenta, 1))")
     N = size(momenta, 2)
@@ -361,23 +311,16 @@ end
 """
     append_comoving_pz(momenta) -> momenta3
 
-Return a (3, N) copy of the (2, N) transverse `momenta` with a third row of exact zeros.
+Return a (3, N) copy of the (2, N) transverse `momenta` with a third row of zeros.
 
-This is not "neglecting p_z": it is the production kinematics. A quark created in the hard
-scattering at t = z = 0 and free-streaming to the hydro start time arrives at
+This is the production kinematics. A quark created at t = z = 0 that streams freely arrives at τ₀ with
 
-    t = τ₀ cosh y,   z = τ₀ sinh y   ⇒   η_s = artanh(z/t) = y   (exactly)
+    t = τ₀ cosh y,   z = τ₀ sinh y   ⇒   η_s = artanh(z/t) = y,
 
-so its rapidity relative to the fluid at its own position, y − η_s, is exactly zero, and
-p_z* = m_T sinh(y − η_s) = 0. Two consequences worth knowing:
-
-  * it is independent of τ₀ — a free-streaming quark is comoving at every time, not just at τ₀,
-    because the Bjorken field v = z/t and a free worldline z = v t are the same relation;
-  * the whole production rapidity spectrum then lives in η_s, not in p_z*. dN/dy is recovered as
-    ρ(η_s) ⊛ P(K) with the kernel from `track_eta_s` — see `kernel_accumulate_eta_s_cpu!`.
-
-It is also the internally consistent partner of a non-thermal FONLL p_T: `:thermal` asserts the
-quark is longitudinally equilibrated at τ₀ while transversally it is not, and nothing does that.
+so p_z* = m_T sinh(y − η_s) = 0 at any τ₀. The production rapidity spectrum is then carried by η_s, and
+dN/dy = ρ(η_s) ⊛ P(K) with the kernel from `track_eta_s` (see `kernel_accumulate_eta_s_cpu!`).
+It is also the consistent choice for a non-thermal p_T spectrum. `:thermal` would take the quark to be
+equilibrated in the longitudinal direction only.
 """
 function append_comoving_pz(momenta::AbstractMatrix)
     size(momenta, 1) == 2 || error("append_comoving_pz: expected 2 transverse momentum rows, got $(size(momenta, 1))")
@@ -389,17 +332,15 @@ end
 """
     append_pz(mode, momenta, positions, m, T_of_r; antithetic=false, rng) -> momenta3
 
-The p_z completion, selected by `mode`:
+The p_z row at t0, selected by `mode`:
 
-  `:thermal`  — the thermal conditional at the local T(r, τ₀) (`append_thermal_pz`). The shipped
-                default, and what every product generated before 2026-09-01 carries.
-  `:comoving` — p_z* = 0 (`append_comoving_pz`), the free-streaming initial condition.
+  `:thermal`   the thermal conditional at the local T(r, τ₀) (`append_thermal_pz`), the default
+  `:comoving`  p_z* = 0 (`append_comoving_pz`), the free-streaming initial condition
 
-Measured cost of switching (2026-09-01, LP1 `pbpb_const_fonll` config, real Pb+Pb background):
-freeze-out p_T spectrum < 1 %, final dN/dy 2 %, rapidity kernel 6 %. The two become
-indistinguishable by τ ≈ 1 fm — at T = 0.58 the drag time is ≈ 0.10 fm, so the initial p_z is
-forgotten almost immediately. `:comoving` is the defensible choice; the default stays `:thermal`
-so existing products remain bit-identical.
+On a Pb+Pb background the choice moves the freeze-out p_T spectrum by less than 1 %, the final dN/dy by
+2 % and the rapidity kernel by 6 %. The two agree from τ ≈ 1 fm on, because the drag time is ≈ 0.10 fm
+at T = 0.58 GeV. `:comoving` is the physical choice. `:thermal` is the default so that earlier outputs
+reproduce.
 """
 function append_pz(mode::Symbol, momenta::AbstractMatrix, positions::AbstractMatrix, m::Real, T_of_r;
                    antithetic::Bool = false, rng::AbstractRNG = Random.default_rng(),
@@ -417,10 +358,8 @@ end
 """
     check_momentum_dims(dimensions, pdim, radial_mode, bjorken_redshift, initial_time)
 
-The contract: `pdim == dimensions` is the historical (bit-identical) engine; the only other
-supported combination is a 2-D transverse plane carrying 3 momentum components. The Bjorken
-redshift dp_z/dτ = −p_z/τ is the longitudinal free-streaming of a boost-invariant system and is
-only meaningful for that combination, with a positive initial Milne time.
+Allowed combinations: `pdim == dimensions`, or a 2-D transverse plane with 3 momentum components. The
+Bjorken redshift dp_z/dτ = −p_z/τ needs the latter and a positive initial time.
 """
 function check_momentum_dims(dimensions::Int, pdim::Int, radial_mode::Bool, bjorken_redshift::Bool, initial_time::Real;
                              pz_init::Symbol = :thermal, track_eta_s::Bool = false)
