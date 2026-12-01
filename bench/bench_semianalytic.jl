@@ -18,7 +18,7 @@
 #   (S5) the comoving blast wave (`DsT = 0`). Every quark carries p = m·γ(r)·v(r) at its own radius,
 #        so the check is made particle by particle.
 #
-# Figures: bench/results/figures/semianalytic_*.png, one per block and a summary sheet.
+# Figures: bench/results/figures/semianalytic_*.png, one per block.
 #
 #   julia --project=. bench/bench_semianalytic.jl
 #   LIM_BENCH_QUICK=1 ...       smaller ensembles (about ⅓ of the wall time)
@@ -31,16 +31,8 @@ const NOPLOT = get(ENV, "LIM_NOPLOT", "0") == "1"
 const FIGDIR = joinpath(RESULTS, "figures")
 NOPLOT || mkpath(FIGDIR)
 
-if !NOPLOT
-    ENV["GKSwstype"] = get(ENV, "GKSwstype", "100")
-    using Plots
-    gr()
-    default(; fontfamily = "sans-serif", framestyle = :box, grid = true, legend = :best,
-            dpi = 150, lw = 2, ms = 4, size = (560, 420),
-        left_margin = 6Plots.mm, bottom_margin = 6Plots.mm, top_margin = 3Plots.mm)
-end
-const PANELS = Any[]
-stash!(p) = (NOPLOT || push!(PANELS, p); p)
+NOPLOT || include(joinpath(@__DIR__, "..", "examples", "plot_style.jl"))
+figure(name, panels...; kw...) = save_panels(joinpath(FIGDIR, "semianalytic_$name.png"), panels...; kw...)
 
 const M, DST = 1.5, 0.11634
 const TBATH  = 0.30
@@ -91,16 +83,19 @@ let N = QUICK ? 100_000 : 400_000
     gate!(rel(sxx, e_xx) < 0.02, "(S1) σ_xx = 2(T/m)/η²·(ηt − 1 + e^{−ηt}) across the crossover")
     gate!(rel(sxp, e_xp) < 0.03, "(S1) σ_xp = (T/η)(1 − e^{−ηt})")
     if !NOPLOT
-        ηt = ETA .* tt
-        p = plot(ηt, sxx ./ e_xx[end]; m = :circle, c = :steelblue, label = "σ_xx  measured",
-                 xlabel = "η_D t", ylabel = "covariance / its own late value",
-                 title = "(S1) OU phase space: exact vs engine")
-        plot!(p, ηt, e_xx ./ e_xx[end]; ls = :dash, c = :black, label = "σ_xx  exact")
-        plot!(p, ηt, sxp ./ e_xp[end]; m = :square, c = :firebrick, label = "σ_xp  measured")
-        plot!(p, ηt, e_xp ./ e_xp[end]; ls = :dashdot, c = :black, label = "σ_xp  exact")
-        plot!(p, ηt, spp ./ e_pp[end]; m = :diamond, c = :seagreen, label = "σ_pp  measured")
-        hline!(p, [1.0]; ls = :dot, c = :gray, label = "σ_pp  exact (= mT)")
-        savefig(stash!(p), joinpath(FIGDIR, "semianalytic_S1_ou_covariance.png"))
+        x = ETA .* tt
+        ta = range(1e-3, last(x); length = 300) ./ ETA
+        f_xx(t) = ETA * t - 1 + exp(-ETA * t)
+        f_xp(t) = 1 - exp(-ETA * t)
+        p = plot(; xlabel = tex(raw"\eta_D t"), ylabel = "covariance / late value", ylims = (0, 1.1),
+                 title = "phase-space covariance", legend = :bottomright)
+        plot!(p, ETA .* ta, ones(300); c = BLACK, label = "closed form")
+        plot!(p, ETA .* ta, f_xp.(ta) ./ f_xp(tt[end]); c = BLACK, label = "")
+        plot!(p, ETA .* ta, f_xx.(ta) ./ f_xx(tt[end]); c = BLACK, label = "")
+        scatter!(p, x, spp ./ e_pp; c = GOLD, m = :diamond, label = tex(raw"\sigma_{pp}"))
+        scatter!(p, x, sxp ./ e_xp[end]; c = PURPLE, m = :square, label = tex(raw"\sigma_{xp}"))
+        scatter!(p, x, sxx ./ e_xx[end]; c = BLUE, label = tex(raw"\sigma_{xx}"))
+        figure("S1_ou_covariance", p)
     end
 end
 
@@ -141,26 +136,21 @@ let N = QUICK ? 100_000 : 300_000
     end
     gate!(worst < 0.03, "(S2) the whole ⟨p²⟩(t) curve follows the exact BGK law at every Δt (3 %)")
     if !NOPLOT
-        cols = [:steelblue, :firebrick, :seagreen, :darkorange]
-        # exact law as a wide pale line, engine results as markers
+        cols = [BLUE, GOLD, PURPLE, SKY]
+        marks = [:circle, :diamond, :square, :utriangle]
         tt_ref = range(0, tf; length = 200)
         e_ref  = [exp(-t / τn) * p2_0 + (1 - exp(-t / τn)) * p2eq for t in tt_ref]
-        pa = plot(tt_ref, e_ref; lw = 7, c = :gray85,
-                  label = "exact  e^{−t/τ_n}⟨p²⟩₀ + (1−e^{−t/τ_n})⟨p²⟩_eq",
-                  xlabel = "t [fm]", ylabel = "⟨p²⟩ [GeV²]", title = "(S2) BGK: the exact moment law")
-        for (i, (dt, tt, m_p2, _)) in enumerate(curves)
-            scatter!(pa, tt, m_p2; m = :circle, ms = 4, c = cols[mod1(i, 4)], label = "engine Δt = $dt")
-        end
-        hline!(pa, [p2eq]; ls = :dot, c = :black, label = "Jüttner ⟨p²⟩")
-        pb = plot(; xlabel = "t [fm]", ylabel = "⟨p²⟩ engine / exact − 1",
-                  title = "(S2) residual — no Δt trend left", ylims = (-0.06, 0.06))
+        xlab = tex(raw"t\ \ [\mathrm{fm}]")
+        pa = plot(tt_ref, e_ref; c = BLACK, label = "closed form", xlabel = xlab, title = "BGK relaxation",
+                  ylabel = tex(raw"\langle p^2 \rangle\ \ [\mathrm{GeV}^2]"))
+        pb = plot([0, tf], [0, 0]; c = BLACK, label = "", xlabel = xlab, ylims = (-1, 1), title = "deviation",
+                  ylabel = tex(raw"\langle p^2 \rangle\ \mathrm{deviation}\ \ [\%]"))
         for (i, (dt, tt, m_p2, e_p2)) in enumerate(curves)
-            plot!(pb, tt, m_p2 ./ e_p2 .- 1; m = :circle, c = cols[mod1(i, 4)], label = "Δt = $dt")
+            lab = tex("\\Delta t = $dt\\ \\mathrm{fm}")
+            scatter!(pa, tt[i:2:end], m_p2[i:2:end]; c = cols[i], m = marks[i], label = lab)
+            scatter!(pb, tt, 100 .* (m_p2 ./ e_p2 .- 1); c = cols[i], m = marks[i], label = "")
         end
-        hline!(pb, [0.0]; ls = :dash, c = :black, label = "")
-        hspan!(pb, [-0.03, 0.03]; c = :gray90, alpha = 0.5, label = "gate band (3 %)")
-        savefig(stash!(plot(pa, pb; layout = (1, 2), size = (1150, 430))),
-                joinpath(FIGDIR, "semianalytic_S2_bgk_moment_law.png"))
+        figure("S2_bgk_moment_law", pa, pb)
     end
 end
 
@@ -208,19 +198,21 @@ let N = 20_000, τ0 = 0.4, τf = 6.0, pT = 1.2
     wz = maximum(abs.(pz2 ./ e_pz2 .- 1))
     @printf("  ⟨p_z*²⟩(τ) vs the exact (τ₀/τ)²: worst |meas/exact − 1| = %.3e over τ ∈ [%.1f, %.1f]\n",
             wz, τ0, τf)
-    gate!(wz < 1e-9, "(S3) ⟨p_z*²⟩ ∝ 1/τ² telescopes exactly under free streaming")
+    gate!(wz < 1e-9, "(S3) ⟨p_z*²⟩ ∝ 1/τ² under free streaming")
     if !NOPLOT
-        pa = plot(tt, pz2 ./ pz2[1]; m = :circle, c = :steelblue, yscale = :log10,
-                  xlabel = "τ [fm]", ylabel = "⟨p_z*²⟩(τ) / ⟨p_z*²⟩(τ₀)",
-                  label = "engine", title = "(S3) Bjorken redshift, free streaming")
-        plot!(pa, tt, (τ0 ./ tt) .^ 2; ls = :dash, c = :black, label = "exact (τ₀/τ)²")
-        pb = plot(tt, xm; m = :circle, c = :firebrick, xlabel = "τ [fm]", ylabel = "⟨x_⊥⟩ [fm]",
-                  label = "engine", title = "(S3) transverse streaming with a redshifting E")
-        plot!(pb, tt, xe; ls = :dash, c = :black, label = "per-particle closed form")
-        plot!(pb, tt, 8.0 .+ (pT / mT) .* (tt .- τ0); ls = :dot, c = :gray,
-              label = "p_z* = 0 branch (x₀ + p_⊥τ/m_T)")
-        savefig(stash!(plot(pa, pb; layout = (1, 2), size = (1100, 420))),
-                joinpath(FIGDIR, "semianalytic_S3_free_streaming.png"))
+        ta = range(τ0, τf; length = 200)
+        pa = plot(ta, (τ0 ./ ta) .^ 2; c = BLACK, yscale = :log10, label = tex(raw"(\tau_0/\tau)^2"),
+                  xlabel = tex(raw"\tau\ \ [\mathrm{fm}]"), title = "Bjorken redshift",
+                  ylabel = tex(raw"\langle p_z^{*2} \rangle\, /\, \langle p_z^{*2} \rangle_0"))
+        scatter!(pa, tt, pz2 ./ pz2[1]; c = BLUE, label = "engine")
+        d = collect(dts)
+        pb = plot(d, 1e5 * errs[1] .* d ./ d[1]; c = BLACK, xscale = :log10, yscale = :log10, label = "first order",
+                  xlabel = tex(raw"\Delta t\ \ [\mathrm{fm}]"), title = "position error", legend = :topleft,
+                  ylabel = tex(raw"\mathrm{max}\ |\Delta\langle x \rangle|\ \ [10^{-5}\ \mathrm{fm}]"),
+                  xticks = (d, string.(d)), ylims = (1.8, 23),
+                  yticks = ([2, 5, 10, 20], ["2", "5", "10", "20"]))
+        scatter!(pb, d, 1e5 .* errs; c = BLUE, label = "engine")
+        figure("S3_free_streaming", pa, pb)
     end
 end
 
@@ -254,22 +246,20 @@ let N = QUICK ? 60_000 : 200_000
         push!(ksres, (d, meas, ref, ks))
     end
     if !NOPLOT
-        p = plot(; xlabel = "|p| [GeV]", ylabel = "normalised density", yscale = :log10,
-                 title = "(S4) equilibrium shape vs exact Jüttner", ylims = (1e-4, 3))
-        for (k, (d, meas, ref, ks)) in enumerate(ksres)
-            edges = range(0, 4.5; length = 60)
-            h(v) = begin
-                c = zeros(length(edges) - 1)
-                for x in v; b = searchsortedlast(edges, x); 1 <= b <= length(c) && (c[b] += 1); end
-                c ./ (sum(c) * step(edges))
-            end
-            ctr = (edges[1:end-1] .+ edges[2:end]) ./ 2
-            plot!(p, ctr, max.(h(meas), 1e-5); m = :circle, c = k == 1 ? :steelblue : :firebrick,
-                  label = "engine, $d rows")
-            plot!(p, ctr, max.(h(ref), 1e-5); ls = :dash, c = :black,
-                  label = k == 1 ? "exact Jüttner p^{d−1}e^{−(E−m)/T}" : "")
+        p = plot(; xlabel = tex(raw"|p|\ \ [\mathrm{GeV}]"), yscale = :log10, ylims = (1e-3, 2),
+                 ylabel = tex(raw"(1/N)\, dN/d|p|\ \ [\mathrm{GeV}^{-1}]"), title = "equilibrium distribution")
+        edges = range(0, 4.5; length = 46)
+        ctr   = (edges[1:end-1] .+ edges[2:end]) ./ 2
+        q     = range(0.02, 4.5; length = 300)
+        for (k, (d, meas, _, _)) in enumerate(ksres)
+            w(p) = p^(d - 1) * exp(-(sqrt(p^2 + M^2) - M) / TBATH)
+            Z = quadgk(w, 0, Inf)[1]
+            plot!(p, q, w.(q) ./ Z; c = BLACK, label = k == 1 ? "Jüttner" : "")
+            h = [count(x -> edges[j] <= x < edges[j+1], meas) for j in eachindex(ctr)] ./ (length(meas) * step(edges))
+            keep = h .> 1e-3
+            scatter!(p, ctr[keep], h[keep]; c = (BLUE, GOLD)[k], m = (:circle, :diamond)[k], label = "$d momentum rows")
         end
-        savefig(stash!(p), joinpath(FIGDIR, "semianalytic_S4_juttner_shape.png"))
+        figure("S4_juttner_shape", p)
     end
 end
 
@@ -328,28 +318,21 @@ let N = QUICK ? 20_000 : 60_000
         dvdr(r) = r < 8.0 ? vmax / 8.0 : 0.0
         lag(r) = (v = vprof(min(r, last(xg))); -M * dvdr(r) / (1 - v^2)^1.5 * v * last(dts))
         rline = range(0, maximum(rr_s); length = 400)
-        pa = plot(rr_s, 1e3 .* res_s; seriestype = :scatter, ms = 1.4, mswidth = 0,
-                  c = :steelblue, alpha = 0.4, label = "per particle (Δt = $(last(dts)) fm)",
-                  xlabel = "r [fm]", ylabel = "p_meas − m·γ(r)v(r)  [MeV]",
-                  title = "(S5) comoving blast wave, particle by particle")
-        plot!(pa, rline, 1e3 .* lag.(rline); ls = :dash, c = :black, lw = 2,
-              label = "predicted one-step lag  −m·d(γv)/dr·v·Δt")
-        hline!(pa, [0.0]; c = :gray, ls = :dot, lw = 1, label = "")
-        pb = plot(collect(dts), worsts; m = :circle, c = :steelblue,
-                  xscale = :log10, yscale = :log10, xlabel = "Δt [fm]",
-                  ylabel = "worst |p_meas − m·γ(r)v(r)| [GeV]",
-                  label = "measured", title = "(S5) ... and it vanishes as Δt (order $(fmt(ord; d = 2)))")
-        plot!(pb, collect(dts), worsts[1] .* (collect(dts) ./ dts[1]); ls = :dash, c = :black,
-              label = "slope 1")
-        savefig(stash!(plot(pa, pb; layout = (1, 2), size = (1150, 430))),
-                joinpath(FIGDIR, "semianalytic_S5_blastwave_vs_free.png"))
+        pa = scatter(rr_s[1:40:end], 1e3 .* res_s[1:40:end]; c = BLUE, label = "quarks", legend = :bottomleft,
+                     xlabel = tex(raw"r\ \ [\mathrm{fm}]"), ylabel = tex(raw"|p| - m\gamma v\ \ [\mathrm{MeV}]"),
+                     title = "comoving momentum")
+        plot!(pa, rline, 1e3 .* lag.(rline); c = BLACK, label = "one-step lag")
+        d = collect(dts)
+        pb = plot(d, 1e3 * worsts[1] .* d ./ d[1]; c = BLACK, xscale = :log10, yscale = :log10, label = "first order",
+                  xlabel = tex(raw"\Delta t\ \ [\mathrm{fm}]"), title = "largest deviation", legend = :topleft,
+                  ylabel = tex(raw"\mathrm{max}\ ||p| - m\gamma v|\ \ [\mathrm{MeV}]"),
+                  xticks = (d, string.(d)), ylims = (0.055, 0.65),
+                  yticks = ([0.1, 0.2, 0.5], ["0.1", "0.2", "0.5"]))
+        scatter!(pb, d, 1e3 .* worsts; c = BLUE, label = "engine")
+        figure("S5_blastwave", pa, pb)
     end
 end
 
-if !NOPLOT && !isempty(PANELS)
-    sheet = plot(PANELS...; layout = (length(PANELS), 1), size = (1100, 420 * length(PANELS)))
-    savefig(sheet, joinpath(FIGDIR, "semianalytic_summary.png"))
-    println("\n  figures → $(FIGDIR)")
-end
+NOPLOT || println("\n  figures: bench/results/figures")
 
 finish!("bench_semianalytic")
