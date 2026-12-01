@@ -1,11 +1,11 @@
 # example_common.jl: shared helpers, included by each example. They are not part of the package.
 #
 #   uniform_bath(T)      a box at fixed T with no flow
-#   bjorken_fireball()   a cooling, radially expanding medium, in place of a hydro output
+#   expanding_medium()   a cooling, radially expanding medium, in place of a hydro output
 #
 # Both return `(xgrid, tgrid, T_field, v_field)` in the layout the engine expects, with
 # `T_field[i, j] = T(xgrid[i], tgrid[j])` in GeV and `v_field` the radial flow velocity in units of c.
-using LangevInMedium, Random, Statistics, Printf, QuadGK, Bessels
+using LangevInMedium, Random, Statistics, Printf, QuadGK, Bessels, LinearAlgebra
 
 const HBARC = LangevInMedium.GevInvTofm      # ħc [GeV fm], as in the package
 
@@ -17,22 +17,16 @@ function uniform_bath(T; τ0 = 0.0, τf = 10.0, rmax = 300.0)
 end
 
 """
-    bjorken_fireball(; T0, τ0, τf, σ, vmax, Tfo, rmax)
+    expanding_medium(; T0, τ0, τf, σ, vmax, T_floor, rmax)
 
-A cooling medium with `T(r, τ) = max(T_floor, T0·(τ0/τ)^{1/3}·exp(−r²/2σ²))` and a saturating radial
-flow `v(r, τ) = vmax·tanh(r/σ)·min(1, τ/τ_rise)`. It is not a hydro solution. It combines ideal
-Bjorken cooling, a Gaussian transverse profile and a flow that builds up over ≈ 2 fm, and it can be
-replaced by any tabulated `T` and `v`.
+`T(r, τ) = max(T_floor, T0·(τ0/τ)^{1/3}·exp(−r²/2σ²))` with the radial flow
+`v(r, τ) = vmax·tanh(r/σ)·min(1, τ/τ_rise)`. This is not a solution of hydrodynamics. Any tabulated
+`T` and `v` can take its place.
 
-`T_floor` is the temperature outside the hot region. It must lie below the freeze-out temperature. A
-floor at `Tfo` puts the whole outside region on the freeze-out isotherm, and the result then depends
-on whether the freeze-out test is `<` or `<=`.
-
-`rmax` lies well outside the hot region. The engine clamps the background at the table edge, so a
-particle beyond it feels the `T` and `v` of the rim. The engine warns when that happens, and the
-remedy is a larger `rmax`.
+`T_floor` has to lie below the freeze-out temperature, and `rmax` outside the region the particles
+reach. Beyond the table the engine uses the values at its edge, and warns.
 """
-function bjorken_fireball(; T0 = 0.50, τ0 = 0.4, τf = 15.0, σ = 4.0, vmax = 0.65,
+function expanding_medium(; T0 = 0.50, τ0 = 0.4, τf = 15.0, σ = 4.0, vmax = 0.65,
                             T_floor = 0.05, rmax = 26.0, τ_rise = 2.0, nr = 209)
     xg = collect(range(0.0, rmax; length = nr))
     tg = collect(τ0:0.05:τf)
@@ -44,9 +38,8 @@ end
 """
     fonll_density(r_grid, p_grid; σ = 3.0, n = 3.1, p_ref = 2.1)
 
-A separable initial phase-space density `f[p_index, r_index]` of the shape the engine's sampler
-expects, a steeply falling charm `p_T` spectrum `(1 + (p/p_ref)²)^{−n}` times a Gaussian transverse
-profile. The sampler integrates with trapezoids on the grid nodes.
+Initial phase-space density `f[p_index, r_index]`, a falling charm spectrum `(1 + (p/p_ref)²)^{−n}`
+times a Gaussian in r.
 """
 function fonll_density(r_grid, p_grid; σ = 3.0, n = 3.1, p_ref = 2.1)
     [(1 + (p / p_ref)^2)^(-n) * exp(-r^2 / (2σ^2)) for p in p_grid, r in r_grid]
@@ -76,30 +69,50 @@ function juttner_mean(g, M, T, d)
     num / den
 end
 
-"Normalised histogram of `v` on `edges`; returns (centres, density)."
-function hist(v, edges)
+"""
+    current_decay_rate(M, T)
+
+Slowest rate of the ℓ=1 sector in units of η_D, for 3-D momenta. It is the lowest eigenvalue of the
+Fokker–Planck operator on f_eq(p)·φ(p)·p̂, from linear finite elements in p.
+"""
+function current_decay_rate(M, T; n = 2000, pmax = 40T)
+    h = pmax / n
+    A, a, B, b = zeros(n), zeros(n - 1), zeros(n), zeros(n - 1)
+    for e in 1:n, (g, wt) in ((0.5 - sqrt(15) / 10, 5 / 18), (0.5, 8 / 18), (0.5 + sqrt(15) / 10, 5 / 18))
+        p = (e - 1 + g) * h
+        w = wt * h * p^2 * exp(-(sqrt(p^2 + M^2) - M) / T)
+        k(N1, N2, d1, d2) = M * T * w * (d1 * d2 / h^2 + 2N1 * N2 / p^2)
+        A[e] += k(g, g, 1, 1); B[e] += w * g^2
+        e > 1 || continue
+        A[e-1] += k(1 - g, 1 - g, -1, -1); B[e-1] += w * (1 - g)^2
+        a[e-1] += k(1 - g, g, -1, 1);      b[e-1] += w * g * (1 - g)
+    end
+    K, W = SymTridiagonal(A, a), SymTridiagonal(B, b)
+    F = ldlt(K); v = collect(1.0:n)
+    for _ in 1:400
+        v = F \ (W * v); v ./= sqrt(dot(v, W * v))
+    end
+    dot(v, K * v)
+end
+
+"Normalised histogram of `v` on `edges` with weights `w`; returns (centres, density)."
+function hist(v, edges; w = nothing)
     c = zeros(length(edges) - 1)
-    for x in v
+    for (i, x) in enumerate(v)
         b = searchsortedlast(edges, x)
-        1 <= b <= length(c) && (c[b] += 1)
+        1 <= b <= length(c) && (c[b] += w === nothing ? 1.0 : w[i])
     end
     ((edges[1:end-1] .+ edges[2:end]) ./ 2, c ./ max(sum(c) * step(edges), eps()))
 end
 
-"Set up Plots once, honouring LIM_NOPLOT=1. Returns true if plotting is on."
-function plots_on()
-    get(ENV, "LIM_NOPLOT", "0") == "1" && return false
-    ENV["GKSwstype"] = get(ENV, "GKSwstype", "100")
-    @eval Main begin
-        using Plots
-        gr()
-        default(; fontfamily = "sans-serif", framestyle = :box, grid = true, legend = :best,
-                dpi = 150, lw = 2, ms = 4, size = (620, 440),
-                left_margin = 6Plots.mm, bottom_margin = 6Plots.mm, top_margin = 3Plots.mm)
-    end
-    true
-end
+# Plots and LaTeXStrings are needed for the figures only. Without them, or with LIM_NOPLOT=1, the
+# examples print their numbers.
+const PLOTS = get(ENV, "LIM_NOPLOT", "0") != "1" &&
+              all(p -> Base.find_package(p) !== nothing, ("Plots", "LaTeXStrings"))
+PLOTS && include(joinpath(@__DIR__, "plot_style.jl"))
 
-const EXFIG = joinpath(@__DIR__, "figures")
-savefig_ex(p, name) = (mkpath(EXFIG); Main.savefig(p, joinpath(EXFIG, name));
-                       println("  figure → examples/figures/$name"))
+"Write the panels of an example to examples/figures/`name`."
+function save_example(name, panels...; kw...)
+    save_panels(joinpath(@__DIR__, "figures", name), panels...; kw...)
+    println("\n  figure: examples/figures/$name")
+end

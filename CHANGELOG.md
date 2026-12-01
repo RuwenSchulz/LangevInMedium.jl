@@ -28,6 +28,11 @@ before and after such an entry are not comparable.
   Test: `test/test_bjorken_frame.jl`.
 
 ### Changed
+- README, documentation and figures rewritten. The reference moved from the README to `docs/`, and all figures
+  share `examples/plot_style.jl`. The figures need `LaTeXStrings` in addition to `Plots`.
+- Example 02 is now `02_expanding_medium.jl`. Examples 02, 04 and 05 use `bjorken_frame = :lab`, example 03 uses
+  `proper_time_kicks = true`, and example 01 compares the current with the slowest rate of the Fokker–Planck
+  operator in place of `1/τ_n`.
 - Licence from MIT to Apache-2.0.
 - Comments, docstrings and documentation rewritten. No change to the code apart from the wording of some
   warnings and error messages.
