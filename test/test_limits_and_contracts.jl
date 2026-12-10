@@ -76,6 +76,13 @@ end
     @test_throws ErrorException go(DsT = -0.1)
     @test_throws ErrorException go(DsT = NaN)
     @test go(DsT = 0.0) isa Tuple                                # the comoving limit stays legal
+    # The linear D_sT(T) = slope·max(T, Tfo) + offset is negative below −offset/slope = 0.090 GeV, so on a cold
+    # box (T = 0.08) Tfo = 0.05 is refused as well. The default Tfo = 0.156 keeps it positive.
+    xc, tc, Tc, Vc = flow_box(0.08, 0.0)
+    cold(; kw...) = sim(CPUBackend(), xc, tc, Tc, Vc; N_particles = N, Δt = 1e-3, initial_time = 0.4,
+        final_time = 0.6, save_interval = 0.1, m = M_L, DsT = DST_L, dimensions = 2, DsT_linear = true, kw...)
+    @test_throws ErrorException cold(Tfo = 0.05)
+    @test cold() isa Tuple
 end
 
 # --- L4: the background table and the requested window ---

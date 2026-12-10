@@ -74,7 +74,7 @@ function simulate_ensemble_bulk_gpu(
 
     try
         # --- input checks, as in the CPU driver ---
-        _validate_transport_inputs(m, DsT)
+        _validate_transport_inputs(m, DsT, TemperatureEvolutionn; DsT_linear, DsT_slope, DsT_offset, Tfo)
         _validate_kappa_law(kappa_law; dimensions, relativistic, collision_mode, momentum_langevin, DsT,
                             adaptive_dt = adaptive_dt && time_grid === nothing, integrator_mode)
         _check_time_window(initial_time, final_time, SpaceTimeGrid[end])

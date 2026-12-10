@@ -75,17 +75,30 @@ function _warn_escaped_particles(positions::AbstractMatrix, xgrid)
 end
 
 """
-    _validate_transport_inputs(m, DsT)
+    _validate_transport_inputs(m, DsT, T_field = nothing; DsT_linear = false, DsT_slope, DsT_offset, Tfo)
 
 Refuse `m ≤ 0` and `DsT < 0`. For these `tau_drag` returns 0, which the kernels read as
 `η_D = κ = 0`, so the run would free-stream. `DsT == 0` is allowed: it is the comoving limit
 `p = m·γ·v`. Free streaming is `collision_mode = :none`.
+
+With `DsT_linear = true` the D_sT used is `effective_DsT(T) = DsT_slope·max(T, Tfo) + DsT_offset`, which is
+negative where max(T, Tfo) < −DsT_offset/DsT_slope (0.090 GeV for the defaults). Given the background's
+temperature table, the run is refused if that happens in any of its cells, for the same reason. The law is
+linear in max(T, Tfo), so its smallest value is at the coldest or the hottest finite cell.
 """
-function _validate_transport_inputs(m::Real, DsT::Real)
+function _validate_transport_inputs(m::Real, DsT::Real, T_field = nothing; DsT_linear::Bool = false,
+                                    DsT_slope::Real = 1.765, DsT_offset::Real = -0.159, Tfo::Real = 0.156)
     (isfinite(m) && m > 0) ||
         error("simulate_ensemble_bulk: m = $m is not a positive mass (tau_drag would return 0 and the run would stream freely).")
     (isfinite(DsT) && DsT >= 0) ||
         error("simulate_ensemble_bulk: DsT = $DsT is negative (tau_drag would return 0 and the run would stream freely). For free streaming pass collision_mode = :none; for the comoving limit pass DsT = 0.")
+    if DsT_linear && T_field !== nothing && any(isfinite, T_field)
+        Tlo, Thi = extrema(Iterators.filter(isfinite, T_field))
+        law(T) = effective_DsT(T, DsT; DsT_linear = true, DsT_slope, DsT_offset, Tfo)
+        lo, Tat = law(Tlo) <= law(Thi) ? (law(Tlo), Tlo) : (law(Thi), Thi)
+        lo >= 0 ||
+            error("simulate_ensemble_bulk: the linear D_sT(T) = $DsT_slope·max(T, $Tfo) + ($DsT_offset) is $lo < 0 at T = $Tat GeV on this background (tau_drag would return 0 and those cells would stream freely). Keep Tfo above −DsT_offset/DsT_slope = $(-DsT_offset / DsT_slope) GeV.")
+    end
     return nothing
 end
 
@@ -218,7 +231,7 @@ function simulate_ensemble_bulk_cpu(
     kappa_law::Union{Nothing, KappaLaw} = nothing)
 
     # --- input checks ---
-    _validate_transport_inputs(m, DsT)
+    _validate_transport_inputs(m, DsT, TemperatureEvolutionn; DsT_linear, DsT_slope, DsT_offset, Tfo)
     bjorken_frame in (:lrf, :lab) || error("simulate_ensemble_bulk: bjorken_frame must be :lrf or :lab, got $(bjorken_frame)")
     _validate_kappa_law(kappa_law; dimensions, relativistic, collision_mode, momentum_langevin, DsT,
                         adaptive_dt = adaptive_dt && time_grid === nothing)
