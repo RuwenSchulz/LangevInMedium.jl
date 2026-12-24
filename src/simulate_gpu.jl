@@ -390,6 +390,9 @@ function simulate_ensemble_bulk_gpu(
                     random_norms = sqrt.(sum(random_directions .^ 2, dims=1))
                     random_directions ./= random_norms
                 end
+            elseif position_diffusion
+                # free streaming has no momentum noise, but the positions still diffuse, as in the CPU driver
+                CUDA.randn!(ξ_position)
             end
 
             # 0. Bjorken redshift on the lab momenta (bjorken_frame = :lab)

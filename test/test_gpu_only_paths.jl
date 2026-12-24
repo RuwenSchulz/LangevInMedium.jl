@@ -1,7 +1,9 @@
-# test_gpu_only_paths.jl: two GPU-only features.
+# test_gpu_only_paths.jl: two GPU-only features, and one path where the GPU driver once differed from the CPU driver.
 #
 #   `freezeout_capture`    latches each particle at its T = Tfo crossing in place of the history
 #   `integrator_mode = 1`  drift-midpoint drag
+#   `collision_mode = :none` with `position_diffusion`   the positions diffuse on both backends. Until December 2026 the GPU
+#                          driver never drew this noise, and the positions stood still.
 #
 # The background temperature depends on τ only. Every particle then crosses at the same time, which follows
 # to machine precision from the same interpolated field the kernel reads. It is the crossing of the
@@ -18,6 +20,24 @@ catch
     false
 end
 using LangevInMedium
+
+"variance per axis over 2Dt, for particles at rest in a static bath of uniform T that stream freely and diffuse in position"
+function free_stream_diffusion(backend; N = 100_000, DsT = 0.24, T = 0.25, tf = 2.0)
+    Random.seed!(11)
+    xg = collect(0.0:0.5:60.0); tg = collect(0.0:0.5:4.0)
+    rg = collect(0.0:0.5:20.0); pg = collect(0.05:0.1:8.0)
+    out = Base.invokelatest(simulate_ensemble_bulk, backend, rg, pg, ones(length(pg), length(rg)),
+        fill(T, length(xg), length(tg)), zeros(length(xg), length(tg)), (xg, tg);
+        x_init = zeros(2, N), p_init = zeros(2, N), N_particles = N, Δt = 0.05, initial_time = 0.0, final_time = tf,
+        save_interval = 1.0, m = 1.5, DsT = DsT, dimensions = 2, collision_mode = :none, position_diffusion = true)
+    x = Array(out[3][end])
+    D = DsT / T * 0.1973269804                       # fm
+    return [mean(abs2, x[d, :]) / (2D * tf) for d in 1:2]
+end
+
+@testset "F6 free streaming with position diffusion: ⟨x²⟩ = 2Dt per axis (CPU)" begin
+    @test all(abs.(free_stream_diffusion(CPUBackend()) .- 1) .< 5 * sqrt(2 / 100_000))
+end
 
 if !HAVE_CUDA
     @warn "CUDA not functional: the GPU-only paths (freezeout_capture, integrator_mode = 1) are not covered"
@@ -54,6 +74,10 @@ else
             x_init = x0, p_init = p0, N_particles = N, Δt = dt, initial_time = TAU0,
             final_time = TAU0 + tf, save_interval = 1.0, m = M, DsT = DsT, dimensions = 2,
             Tfo = Tfo, freezeout_capture = true, freezeout_interp = interp)
+    end
+
+    @testset "F6 free streaming with position diffusion: ⟨x²⟩ = 2Dt per axis (GPU)" begin
+        @test all(abs.(free_stream_diffusion(GPUBackend()) .- 1) .< 5 * sqrt(2 / 100_000))
     end
 
     @testset "F1 freeze-out capture books the T = Tfo crossing" begin
