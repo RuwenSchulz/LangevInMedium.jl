@@ -2,7 +2,7 @@
 # make_animation.jl: the animation at the top of the README
 #
 # Charm quarks in the expanding medium of example 02. Left: the transverse plane with the temperature, the
-# freeze-out isotherm and 200 of the quarks. Right: the p_T spectrum of the quarks inside the isotherm,
+# freeze-out isotherm and 400 of the quarks. Right: the p_T spectrum of the quarks inside the isotherm,
 # compared with the spectrum they would have in local equilibrium at their own positions.
 #
 #   julia --project=. docs/figures/make_animation.jl
@@ -56,7 +56,7 @@ c, h0 = hist(pT(1, hot(1)), EDGES)
 const L  = 10.0
 const GX = range(-L, L; length = 161)
 const HEAT = cgrad([:white, RGB(1.0, 0.94, 0.76), RGB(0.99, 0.82, 0.42), RGB(0.95, 0.62, 0.16), RGB(0.80, 0.40, 0.08)])
-const SHOW = 1:200
+const SHOW = 1:400
 const TAIL = 10
 
 function frame(k)
